@@ -1,8 +1,9 @@
 import os
 import re
-import json
 import io
+import json
 import zipfile
+import tempfile
 import xml.etree.ElementTree as ET
 import pandas as pd
 import streamlit as st
@@ -16,7 +17,7 @@ st.set_page_config(page_title="AWM E-SOP to PFMEA Generator", layout="wide")
 
 # --- Pydantic Schema for Strict Excel Column Output ---
 class PFMEARow(BaseModel):
-    process_step: str = Field(description="Process Step / Function including step number, operation, JIG No, and Parts No")
+    process_step: str = Field(description="Process Step / Function including step code, operation, JIG No, and Parts No")
     requirements: str = Field(description="Critical product/process requirements and diagram callouts")
     failure_mode: str = Field(description="Potential Failure Mode (what could go wrong at this step)")
     failure_effect: str = Field(description="Potential Effects of Failure on the assembly or end customer")
@@ -49,43 +50,43 @@ if "pfmea_df" not in st.session_state:
 if "awm_steps" not in st.session_state:
     st.session_state.awm_steps = {}
 
-if "zip_images" not in st.session_state:
-    st.session_state.zip_images = {}
+if "temp_dir" not in st.session_state:
+    st.session_state.temp_dir = None
 
-# --- Helper: Parse AWM XML Data Inside Uploaded E-SOP ZIP ---
-def parse_awm_zip(uploaded_zip):
+# --- Helper: Parse AWM XML Data (awm_data) ---
+def parse_awm_xml(extract_dir: str):
     steps_found = {}
-    images_map = {}
+    awm_data_path = None
+    image_lookup = {}
 
-    with zipfile.ZipFile(uploaded_zip, "r") as z:
-        all_names = z.namelist()
+    # Walk extracted folder to find awm_data and index all images
+    for root_dir, _, files in os.walk(extract_dir):
+        for f in files:
+            full_path = os.path.join(root_dir, f)
+            lower_f = f.lower()
+            if lower_f.startswith("awm_data"):
+                awm_data_path = full_path
+            if lower_f.endswith((".jpg", ".jpeg", ".png", ".bmp", ".gif")):
+                image_lookup[lower_f] = full_path
 
-        # 1. Cache all images inside the ZIP by lowercase filename for fast lookup
-        for name in all_names:
-            if name.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".bmp")):
-                base = os.path.basename(name).lower()
-                images_map[base] = z.read(name)
+    if not awm_data_path:
+        return steps_found
 
-        # 2. Locate awm_data XML/HTML file inside template/data
-        data_candidates = [
-            n for n in all_names
-            if os.path.basename(n).lower().startswith("awm_data")
-            and not n.endswith("/")
-        ]
+    try:
+        with open(awm_data_path, "r", encoding="utf-8", errors="ignore") as f:
+            xml_text = f.read()
 
-        if not data_candidates:
-            return steps_found, images_map
+        # Clean potential BOM or trailing junk
+        xml_start = xml_text.find("<?xml")
+        if xml_start != -1:
+            xml_text = xml_text[xml_start:]
 
-        raw_bytes = z.read(data_candidates[0])
-        xml_text = raw_bytes.decode("utf-8", errors="ignore")
-
-        # Parse XML <workmanual> structure
         root = ET.fromstring(xml_text)
         current_section = ""
 
-        for step_el in root.findall(".//step"):
-            step_no = step_el.get("no", "")
-            stepinfo = step_el.find("stepinfo")
+        for step_elem in root.findall(".//step"):
+            step_no = step_elem.attrib.get("no", "")
+            stepinfo = step_elem.find("stepinfo")
             if stepinfo is None:
                 continue
 
@@ -93,90 +94,99 @@ def parse_awm_zip(uploaded_zip):
             name = (stepinfo.findtext("name") or "").strip()
             steptime = (stepinfo.findtext("steptime") or "").strip()
 
-            # Track section headers like "***** PCB BREAKING *****"
-            if name.startswith("*****") and name.endswith("*****"):
+            # Check if this is a section header like "***** PCB BREAKING *****"
+            if name.startswith("***") and name.endswith("***"):
                 current_section = name.strip("* ").strip()
                 continue
 
             if not name and not dspno:
                 continue
 
-            # Collect any extra <item> fields (e.g., JIG No, Torque, Work notes)
-            items = [
-                (it.text or "").strip()
-                for it in stepinfo.findall("item")
-                if it.text and it.text.strip()
+            # Extra items (JIG No, Torque, etc.)
+            extra_items = [
+                (itm.text or "").strip()
+                for itm in stepinfo.findall("item")
+                if itm.text and itm.text.strip()
             ]
 
-            # Collect parts from <useparts>
+            # Parts used
             parts_list = []
-            for up in step_el.findall(".//usepart"):
-                els = [
-                    (e.text or "").strip()
-                    for e in up.findall("element")
-                    if e.text and e.text.strip()
-                ]
-                if els:
-                    parts_list.append(" | ".join(els))
+            useparts_elem = step_elem.find("useparts")
+            if useparts_elem is not None:
+                for up in useparts_elem.findall("usepart"):
+                    elems = [
+                        (el.text or "").strip()
+                        for el in up.findall("element")
+                        if el.text and el.text.strip()
+                    ]
+                    if elems:
+                        parts_list.append(" | ".join(elems))
 
-            # Collect linked image filenames from <playname> or <image>
-            linked_imgs = []
-            for pn in step_el.findall(".//playname"):
-                if pn.text and pn.text.strip():
-                    linked_imgs.append(os.path.basename(pn.text.strip()).lower())
-            for im in step_el.findall(".//image"):
-                if im.text and im.text.strip():
-                    linked_imgs.append(os.path.basename(im.text.strip()).lower())
+            # Detail notes
+            detail_text = ""
+            detail_elem = step_elem.find("detail")
+            if detail_elem is not None:
+                detail_texts = [t.strip() for t in detail_elem.itertext() if t and t.strip()]
+                detail_text = " ".join(detail_texts)
 
-            # Build readable summary text for AI & preview
+            # Linked image in <play><playname> or <image>
+            linked_images = []
+            for tag_name in ["playname", "image"]:
+                for node in step_elem.findall(f".//{tag_name}"):
+                    if node.text and node.text.strip():
+                        img_name = os.path.basename(node.text.strip()).lower()
+                        if img_name in image_lookup and img_name != "picture.jpg":
+                            linked_images.append(image_lookup[img_name])
+
+            # Build structured summary text for AI & preview
             lines = []
             if current_section:
                 lines.append(f"Section: {current_section}")
             if dspno:
                 lines.append(f"Step Code (dspno): {dspno}")
-            if step_no:
-                lines.append(f"Sequence No: {step_no}")
+            elif step_no:
+                lines.append(f"Step No: {step_no}")
             lines.append(f"Operation / Work: {name}")
             if steptime:
-                lines.append(f"Standard Time: {steptime}")
-            if items:
-                lines.append("Additional Info / JIG / Torque: " + " | ".join(items))
+                lines.append(f"Cycle Time: {steptime} sec")
+            if extra_items:
+                lines.append("Equipment / JIG / Spec: " + ", ".join(extra_items))
             if parts_list:
-                lines.append("Parts Used:
-- " + "
-- ".join(parts_list))
+                lines.append("Parts Used:\n- " + "\n- ".join(parts_list))
+            if detail_text:
+                lines.append(f"Details: {detail_text}")
 
-            step_summary = "
-".join(lines)
-            code_prefix = dspno if dspno else f"Seq {step_no}"
-            section_tag = f"[{current_section}] " if current_section else ""
-            label = f"{code_prefix} — {section_tag}{name}"
+            code_prefix = dspno if dspno else f"Step {step_no}"
+            sec_tag = f"[{current_section}] " if current_section else ""
+            label = f"{code_prefix} — {sec_tag}{name}"
 
-            # Ensure unique dropdown keys if duplicate names exist
+            # Avoid duplicate keys
             if label in steps_found:
-                label = f"{label} (Seq {step_no})"
+                label = f"{label} (#{step_no})"
 
             steps_found[label] = {
-                "summary": step_summary,
-                "images": linked_imgs,
+                "step_no": int(step_no) if step_no.isdigit() else 0,
+                "raw_text": "\n".join(lines),
+                "images": linked_images,
             }
+    except Exception as e:
+        st.error(f"Error parsing awm_data XML: {e}")
 
-    return steps_found, images_map
+    return steps_found
 
-# --- Helper: Call Google AI Studio Gemini API (Free Tier Compatible) ---
+# --- Helper: Call Gemini API (Standard Free-Tier Gemini Developer API) ---
 def generate_pfmea_from_gemini(api_key: str, step_text: str, image_obj=None):
     clean_key = api_key.strip()
-    # Explicitly use standard Gemini Developer API (vertexai=False) so Google AI Studio Free Tier keys work without billing
-    client = genai.Client(api_key=clean_key, vertexai=False)
+    client = genai.Client(api_key=clean_key)
 
     prompt = """
     You are a senior Manufacturing & Quality Process Engineer creating a Process FMEA (PFMEA) in English.
-    Analyze the provided Assembly-Work Manager (AWM) E-SOP step information and/or diagram image.
+    Analyze the provided Assembly-Work Manager (AWM) E-SOP step information and/or screenshot.
 
     Extract:
-    1. Process Step / Function: Include the Step code (e.g., S0001), Section, Operation/Work description, Part Numbers/Names, JIG No, and Torque specs if shown.
-    2. Requirements: Exact assembly specs, quantities, and any callout instructions visible on the diagram.
-    3. Generate 2 to 4 realistic, specific Potential Failure Modes for this exact step (e.g., wrong program/jig, missing part/chemical, wrong quantity, mis-positioning, improper seating, damage to PCB/component).
+    1. Process Step / Function: Include the Step code/number, Work description, Part Numbers/Names, JIG No, and Torque specs if shown.
+    2. Requirements: Exact assembly specs, quantities, and any callout instructions (e.g., yellow callout boxes on CAD diagrams).
+    3. Generate 2 to 4 realistic, specific Potential Failure Modes for this exact step (e.g., missing part/chemical, wrong quantity, mis-positioning on jig, improper seating).
     4. Provide clear Potential Effects of Failure, Potential Causes of Failure, Prevention Controls, and Detection Controls in professional manufacturing English.
 
     Keep entries concise, practical, and directly tied to the parts, jigs, and instructions shown.
@@ -219,16 +229,18 @@ def generate_pfmea_from_gemini(api_key: str, step_text: str, image_obj=None):
                     "Detection": None,
                     "RPN": None,
                 })
-            return pd.DataFrame(new_rows), None
+            return pd.DataFrame(new_rows)
         except Exception as e:
-            last_error = str(e)
+            last_error = e
             continue
 
-    return pd.DataFrame(), last_error
+    st.error(f"Gemini API Error: {last_error}")
+    return pd.DataFrame(columns=COLUMNS)
 
 # --- Sidebar: API Key & Mode Settings ---
 with st.sidebar:
     st.header("⚙️ Settings")
+
     default_key = ""
     try:
         if "GEMINI_API_KEY" in st.secrets:
@@ -240,7 +252,7 @@ with st.sidebar:
         "Google Gemini API Key",
         value=default_key,
         type="password",
-        help="Automatically loads from Streamlit Secrets if configured."
+        help="Loaded automatically from Streamlit Secrets if configured, or paste your key here."
     )
 
     append_mode = st.radio(
@@ -258,27 +270,29 @@ st.title("🏭 AWM E-SOP → PFMEA Generator (English)")
 
 tab_zip, tab_image = st.tabs(["📦 Option 1: Upload E-SOP ZIP Package", "🖼️ Option 2: Upload AWM Screenshot"])
 
-# TAB 1: E-SOP ZIP Package Mode (Parses awm_data XML + awm_image)
+# TAB 1: ZIP Package Upload Mode
 with tab_zip:
-    uploaded_zip = st.file_uploader("Upload your E-SOP ZIP file (e.g., ep163 esop.zip)", type=["zip"])
+    uploaded_zip = st.file_uploader(
+        "Upload your E-SOP ZIP file (e.g., ep163 esop.zip)",
+        type=["zip"]
+    )
+
     if uploaded_zip is not None:
-        if st.button("📂 Load All Steps from ZIP"):
-            with st.spinner("Parsing awm_data XML and indexing step diagrams..."):
-                try:
-                    steps_dict, imgs_dict = parse_awm_zip(uploaded_zip)
-                    st.session_state.awm_steps = steps_dict
-                    st.session_state.zip_images = imgs_dict
-                    if steps_dict:
-                        st.success(f"Loaded {len(steps_dict)} process steps and {len(imgs_dict)} images!")
-                    else:
-                        st.warning("Could not find awm_data XML inside this ZIP. Try Option 2 (Screenshot Upload).")
-                except Exception as e:
-                    st.error(f"Error reading ZIP: {e}")
+        if st.button("📂 Load All Steps from ZIP", type="secondary"):
+            temp_dir = tempfile.mkdtemp()
+            st.session_state.temp_dir = temp_dir
+            with zipfile.ZipFile(uploaded_zip, "r") as zf:
+                zf.extractall(temp_dir)
+            st.session_state.awm_steps = parse_awm_xml(temp_dir)
+            if st.session_state.awm_steps:
+                st.success(f"Loaded {len(st.session_state.awm_steps)} assembly steps from awm_data!")
+            else:
+                st.warning("Could not find awm_data XML steps inside that ZIP. Try Option 2 (Screenshot Upload).")
 
     if st.session_state.awm_steps:
         chosen_label = st.selectbox("Select Process Step to Generate:", list(st.session_state.awm_steps.keys()))
         step_info = st.session_state.awm_steps[chosen_label]
-        selected_step_text = step_info["summary"]
+        selected_step_text = step_info["raw_text"]
         selected_step_image = None
 
         prev_col1, prev_col2 = st.columns([1, 1])
@@ -286,15 +300,9 @@ with tab_zip:
             st.caption("Extracted Step Details:")
             st.text_area("Step Content", value=selected_step_text, height=220, disabled=True, label_visibility="collapsed")
         with prev_col2:
-            matched_img_bytes = None
-            for img_name in step_info["images"]:
-                if img_name in st.session_state.zip_images:
-                    matched_img_bytes = st.session_state.zip_images[img_name]
-                    break
-
-            if matched_img_bytes:
-                st.caption("Linked Step Diagram:")
-                selected_step_image = Image.open(io.BytesIO(matched_img_bytes))
+            if step_info["images"]:
+                st.caption("Step Diagram Preview:")
+                selected_step_image = Image.open(step_info["images"][0])
                 st.image(selected_step_image, use_container_width=True)
             else:
                 st.info("No diagram linked to this step.")
@@ -304,10 +312,8 @@ with tab_zip:
                 st.error("Please enter your Google Gemini API Key in the left sidebar or Streamlit Secrets.")
             else:
                 with st.spinner(f"Analyzing {chosen_label}..."):
-                    generated_df, err = generate_pfmea_from_gemini(api_key, selected_step_text, selected_step_image)
-                    if err:
-                        st.error(f"Gemini API Error: {err}")
-                    elif not generated_df.empty:
+                    generated_df = generate_pfmea_from_gemini(api_key, selected_step_text, selected_step_image)
+                    if not generated_df.empty:
                         if append_mode.startswith("Append"):
                             st.session_state.pfmea_df = pd.concat([st.session_state.pfmea_df, generated_df], ignore_index=True)
                         else:
@@ -329,10 +335,8 @@ with tab_image:
                 st.error("Please enter your Google Gemini API Key in the left sidebar or Streamlit Secrets.")
             else:
                 with st.spinner("Reading AWM screen and drafting PFMEA rows..."):
-                    generated_df, err = generate_pfmea_from_gemini(api_key, extra_notes, img_preview)
-                    if err:
-                        st.error(f"Gemini API Error: {err}")
-                    elif not generated_df.empty:
+                    generated_df = generate_pfmea_from_gemini(api_key, extra_notes, img_preview)
+                    if not generated_df.empty:
                         if append_mode.startswith("Append"):
                             st.session_state.pfmea_df = pd.concat([st.session_state.pfmea_df, generated_df], ignore_index=True)
                         else:
