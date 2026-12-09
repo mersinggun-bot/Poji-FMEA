@@ -16,10 +16,13 @@ from google.genai import types
 
 st.set_page_config(page_title="AWM E-SOP to PFMEA Generator", layout="wide")
 
+# --- Model Configuration (Updated per Gemini API message) ---
+PRIMARY_MODEL = "gemini-3.5-flash-lite"
+
 # --- Pydantic Schemas for Strict Excel Column Output ---
 class PFMEARow(BaseModel):
     process_step: str = Field(description="Process Step / Function including step code, operation, JIG No, and Parts No")
-    requirements: str = Field(description="Critical product/process requirements, specs, and diagram callouts")
+    requirements: str = Field(description="Critical product/process requirements and diagram callouts")
     failure_mode: str = Field(description="Potential Failure Mode (what could go wrong at this step)")
     failure_effect: str = Field(description="Potential Effects of Failure on the assembly or end customer")
     failure_cause: str = Field(description="Potential Causes of Failure (operator error, machine/jig issue, material)")
@@ -30,14 +33,15 @@ class PFMEAResponse(BaseModel):
     rows: list[PFMEARow]
 
 class BatchStepPFMEA(BaseModel):
-    step_id: str = Field(description="Exact Step ID from the input, e.g., S0001")
+    step_code: str = Field(description="The exact step code from the input (e.g., S0001)")
     process_step: str = Field(description="Process Step / Function including step code, operation, JIG No, and Parts No")
-    requirements: str = Field(description="Critical product/process requirements and specs")
-    failure_modes: list[PFMEARow] = Field(description="2 to 3 distinct Potential Failure Modes for this specific step")
+    requirements: str = Field(description="Critical product/process requirements")
+    failure_modes: list[PFMEARow] = Field(description="2 to 3 specific failure modes for this exact step")
 
 class BatchPFMEAResponse(BaseModel):
     steps: list[BatchStepPFMEA]
 
+# --- Session State Initialization ---
 COLUMNS = [
     "Process Step / Function",
     "Requirements",
@@ -59,8 +63,8 @@ if "pfmea_df" not in st.session_state:
 if "awm_steps" not in st.session_state:
     st.session_state.awm_steps = []
 
-if "awm_images" not in st.session_state:
-    st.session_state.awm_images = {}
+if "step_index" not in st.session_state:
+    st.session_state.step_index = 0
 
 if "batch_excel_bytes" not in st.session_state:
     st.session_state.batch_excel_bytes = None
@@ -68,55 +72,58 @@ if "batch_excel_bytes" not in st.session_state:
 if "batch_summary" not in st.session_state:
     st.session_state.batch_summary = None
 
-# --- Helper: Parse Uploaded AWM E-SOP ZIP ---
-def parse_awm_zip(uploaded_zip):
-    steps_list = []
-    images_dict = {}
+# --- Helper: Get API Key Safely ---
+def get_api_key(sidebar_key: str) -> str:
+    if sidebar_key and sidebar_key.strip():
+        return sidebar_key.strip()
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            return str(st.secrets["GEMINI_API_KEY"]).strip()
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY", "").strip()
 
+# --- Helper: Parse AWM XML inside Uploaded ZIP ---
+def parse_awm_zip(uploaded_zip) -> list[dict]:
+    steps_list = []
     with zipfile.ZipFile(uploaded_zip, "r") as zf:
         all_names = zf.namelist()
-        data_xml_name = None
+        data_candidates = [
+            n for n in all_names
+            if os.path.basename(n).lower().startswith("awm_data")
+            and not n.endswith("/")
+        ]
+        if not data_candidates:
+            return steps_list
 
-        for name in all_names:
-            lower = name.lower()
-            if lower.endswith((".jpg", ".jpeg", ".png", ".bmp", ".gif")):
-                base = os.path.basename(name).lower()
-                images_dict[base] = zf.read(name)
-            if "awm_data" in lower and not lower.endswith("/"):
-                data_xml_name = name
-
-        if not data_xml_name:
-            for name in all_names:
-                if name.lower().endswith(".xml"):
-                    data_xml_name = name
-                    break
-
-        if not data_xml_name:
-            return [], {}
-
-        raw_bytes = zf.read(data_xml_name)
-        xml_text = raw_bytes.decode("utf-8", errors="ignore")
+        xml_bytes = zf.read(data_candidates[0])
+        xml_text = xml_bytes.decode("utf-8", errors="ignore")
         root = ET.fromstring(xml_text)
+
+        image_lookup = {}
+        for n in all_names:
+            if not n.endswith("/") and n.lower().endswith((".jpg", ".jpeg", ".png", ".bmp", ".gif")):
+                image_lookup[os.path.basename(n).lower()] = n
 
         current_section = ""
         for step_el in root.findall(".//step"):
-            seq_no = step_el.get("no", "")
+            seq_no = step_el.attrib.get("no", "")
             stepinfo = step_el.find("stepinfo")
             dspno = ""
             name = ""
-            steptime = ""
-            extra_items = []
+            items = []
 
             if stepinfo is not None:
-                dspno = (stepinfo.findtext("dspno") or "").strip()
-                name = (stepinfo.findtext("name") or "").strip()
-                steptime = (stepinfo.findtext("steptime") or "").strip()
+                dsp_el = stepinfo.find("dspno")
+                name_el = stepinfo.find("name")
+                dspno = (dsp_el.text or "").strip() if dsp_el is not None else ""
+                name = (name_el.text or "").strip() if name_el is not None else ""
                 for it in stepinfo.findall("item"):
-                    txt = (it.text or "").strip()
-                    if txt:
-                        extra_items.append(txt)
+                    if it.text and it.text.strip():
+                        items.append(it.text.strip())
 
-            if name.startswith("***") and not dspno:
+            # Detect section headers like ***** PCB BREAKING *****
+            if not dspno and name.startswith("***"):
                 current_section = name.strip("* ").strip()
                 continue
 
@@ -125,156 +132,109 @@ def parse_awm_zip(uploaded_zip):
 
             parts = []
             for up in step_el.findall(".//usepart"):
-                els = [(e.text or "").strip() for e in up.findall("element") if (e.text or "").strip()]
-                if els:
-                    parts.append(" | ".join(els))
+                elems = [
+                    (el.text or "").strip()
+                    for el in up.findall("element")
+                    if el.text and el.text.strip()
+                ]
+                if elems:
+                    parts.append(" | ".join(elems))
 
             details = []
-            for dt in step_el.findall(".//detail/*"):
-                txt = (dt.text or "").strip()
-                if txt:
-                    details.append(txt)
+            detail_el = step_el.find("detail")
+            if detail_el is not None:
+                for sub in detail_el.iter():
+                    if sub.text and sub.text.strip():
+                        details.append(sub.text.strip())
 
-            img_files = []
+            img_bytes = None
+            img_name = ""
             for pn in step_el.findall(".//playname"):
-                fn = (pn.text or "").strip()
-                if fn:
-                    img_files.append(os.path.basename(fn).lower())
+                if pn.text and pn.text.strip():
+                    candidate = os.path.basename(pn.text.strip()).lower()
+                    if candidate in image_lookup:
+                        img_name = candidate
+                        img_bytes = zf.read(image_lookup[candidate])
+                        break
 
-            step_id = dspno if dspno else f"Seq-{seq_no}"
-            label = f"{step_id} — [{current_section}] {name}" if current_section else f"{step_id} — {name}"
+            code_str = dspno if dspno else f"Seq {seq_no}"
+            sec_prefix = f"[{current_section}] " if current_section else ""
+            label = f"{code_str} — {sec_prefix}{name}"
 
-            lines = []
+            summary_lines = []
             if current_section:
-                lines.append(f"Section: {current_section}")
-            lines.append(f"Step Code: {step_id} (Sequence: {seq_no})")
-            lines.append(f"Operation: {name}")
-            if steptime:
-                lines.append(f"Standard Time: {steptime}")
-            if extra_items:
-                lines.append("Additional Specs / JIG / Torque: " + " | ".join(extra_items))
+                summary_lines.append(f"Section: {current_section}")
+            summary_lines.append(f"Step Code: {code_str} (Seq {seq_no})")
+            summary_lines.append(f"Operation: {name}")
             if parts:
-                lines.append("Parts Used:\n" + "\n".join(f"  - {p}" for p in parts))
+                summary_lines.append("Parts Used:\n- " + "\n- ".join(parts))
+            if items:
+                summary_lines.append("Specs / JIG / Torque:\n- " + "\n- ".join(items))
             if details:
-                lines.append("Work Details:\n" + "\n".join(f"  - {d}" for d in details))
+                summary_lines.append("Work Details:\n- " + "\n- ".join(details))
 
             steps_list.append({
-                "step_id": step_id,
-                "seq_no": seq_no,
                 "label": label,
-                "name": name,
+                "code": code_str,
+                "seq": seq_no,
                 "section": current_section,
-                "summary_text": "\n".join(lines),
-                "img_files": img_files,
+                "name": name,
+                "has_parts": len(parts) > 0,
+                "raw_text": "\n".join(summary_lines),
+                "img_bytes": img_bytes,
+                "img_name": img_name,
             })
 
-    return steps_list, images_dict
+    return steps_list
 
 # --- Helper: Resize Image for Fast Upload ---
-def prepare_fast_image(img: Image.Image, max_dim: int = 1024) -> Image.Image:
-    w, h = img.size
+def prepare_image_for_api(img_obj, max_dim=1024):
+    if img_obj is None:
+        return None
+    w, h = img_obj.size
     if max(w, h) > max_dim:
         scale = max_dim / float(max(w, h))
-        img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
-    if img.mode in ("RGBA", "P"):
-        img = img.convert("RGB")
-    return img
+        img_obj = img_obj.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+    return img_obj
 
-# --- Helper: Build Physically Merged Excel File ---
-def build_merged_excel(df: pd.DataFrame) -> bytes:
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.fillna("").to_excel(writer, index=False, sheet_name="PFMEA")
-        ws = writer.sheets["PFMEA"]
+# --- Helper: Call Gemini API (Single Step) ---
+def generate_single_step_pfmea(api_key: str, step_text: str, image_obj=None) -> pd.DataFrame:
+    client = genai.Client(api_key=api_key)
 
-        header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
-        header_font = Font(color="FFFFFF", bold=True, size=11)
-        thin_side = Side(style="thin", color="BFBFBF")
-        cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    prompt = """
+    You are a senior Manufacturing & Quality Process Engineer creating a Process FMEA (PFMEA) in English.
+    Analyze the provided Assembly-Work Manager (AWM) E-SOP step information and/or diagram.
 
-        # Style Header Row
-        for cell in ws[1]:
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-            cell.border = cell_border
-        ws.row_dimensions[1].height = 28
-
-        # Style Data Rows & Merge Columns A (1) and B (2) across grouped Failure Modes
-        max_row = ws.max_row
-        merge_start = 2
-
-        for r in range(2, max_row + 1):
-            for c in range(1, len(COLUMNS) + 1):
-                cell = ws.cell(row=r, column=c)
-                cell.alignment = Alignment(vertical="top", wrap_text=True)
-                cell.border = cell_border
-
-            val_a = str(ws.cell(row=r, column=1).value or "").strip()
-            if r == 2:
-                merge_start = 2
-            elif val_a != "":
-                if r - 1 > merge_start:
-                    ws.merge_cells(start_row=merge_start, start_column=1, end_row=r - 1, end_column=1)
-                    ws.merge_cells(start_row=merge_start, start_column=2, end_row=r - 1, end_column=2)
-                merge_start = r
-
-        # Handle final group at bottom of sheet
-        if max_row > merge_start:
-            ws.merge_cells(start_row=merge_start, start_column=1, end_row=max_row, end_column=1)
-            ws.merge_cells(start_row=merge_start, start_column=2, end_row=max_row, end_column=2)
-
-        # Set Clean Column Widths
-        col_widths = {
-            "A": 36, "B": 32, "C": 28, "D": 28,
-            "E": 11, "F": 14, "G": 32, "H": 12,
-            "I": 34, "J": 34, "K": 11, "L": 11,
-        }
-        for col_letter, width in col_widths.items():
-            ws.column_dimensions[col_letter].width = width
-
-    return output.getvalue()
-
-# --- Helper: Single Step Gemini Call ---
-def generate_single_step_gemini(api_key: str, step_text: str, image_obj=None):
-    clean_key = api_key.strip()
-    client = genai.Client(api_key=clean_key)
-
-    prompt = (
-        "You are a senior Manufacturing & Quality Process Engineer creating a Process FMEA (PFMEA) in English.\n"
-        "Analyze the provided Assembly-Work Manager (AWM) E-SOP step information and/or diagram.\n"
-        "Extract:\n"
-        "1. Process Step / Function: Include the Step code, operation, Part Numbers/Names, JIG No, and Torque specs if shown.\n"
-        "2. Requirements: Exact assembly specs, quantities, and any callout instructions.\n"
-        "3. Generate 2 to 3 specific Potential Failure Modes for this exact step.\n"
-        "4. Provide clear Potential Effects of Failure, Potential Causes of Failure, Prevention Controls, and Detection Controls in English.\n"
-        "Keep entries concise and directly tied to the parts and instructions shown."
-    )
+    Extract:
+    1. Process Step / Function: Include the Step code, operation name, Part Numbers/Names, JIG No, and Torque specs if shown.
+    2. Requirements: Exact assembly specs, quantities, and any callout instructions (e.g., yellow callout boxes on CAD diagrams).
+    3. Generate 2 to 3 realistic, specific Potential Failure Modes for this exact step.
+    4. Provide concise Potential Effects of Failure, Potential Causes of Failure, Prevention Controls, and Detection Controls in clear English.
+    """
 
     contents = [prompt]
     if step_text:
         contents.append(f"E-SOP Step Data:\n{step_text}")
     if image_obj is not None:
-        contents.append(prepare_fast_image(image_obj))
+        contents.append(prepare_image_for_api(image_obj))
 
     for attempt in range(3):
         try:
             response = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=PRIMARY_MODEL,
                 contents=contents,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=PFMEAResponse,
                     temperature=0.2,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
                 ),
             )
             data = json.loads(response.text)
-            rows_out = []
-            for idx, item in enumerate(data.get("rows", [])):
-                rows_out.append({
-                    "Process Step / Function": item["process_step"] if idx == 0 else "",
-                    "Requirements": item["requirements"] if idx == 0 else "",
+            new_rows = []
+            for item in data.get("rows", []):
+                new_rows.append({
+                    "Process Step / Function": item["process_step"],
+                    "Requirements": item["requirements"],
                     "Potential Failure Mode": item["failure_mode"],
                     "Potential Effects of Failure": item["failure_effect"],
                     "Severity": None,
@@ -286,218 +246,296 @@ def generate_single_step_gemini(api_key: str, step_text: str, image_obj=None):
                     "Detection": None,
                     "RPN": None,
                 })
-            return pd.DataFrame(rows_out), None
+            return pd.DataFrame(new_rows)
         except Exception as e:
             err_str = str(e)
-            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                if attempt < 2:
-                    time.sleep(12)
-                    continue
-            return pd.DataFrame(), f"Gemini API Error: {err_str}"
-    return pd.DataFrame(), "Rate limit exceeded. Please wait 15 seconds and try again."
+            if ("429" in err_str or "RESOURCE_EXHAUSTED" in err_str) and attempt < 2:
+                time.sleep(8)
+                continue
+            raise RuntimeError(f"Gemini API Error: {err_str}")
 
-# --- Helper: Batch Steps Gemini Call (Grouped Output: Step & Req Only Once Per Step) ---
-def generate_batch_gemini(api_key: str, batch_steps: list):
-    clean_key = api_key.strip()
-    client = genai.Client(api_key=clean_key)
+# --- Helper: Call Gemini API (Batch of Steps) ---
+def generate_batch_steps_pfmea(api_key: str, batch_steps: list[dict]) -> list[dict]:
+    client = genai.Client(api_key=api_key)
 
-    combined_text = "\n\n---\n\n".join(s["summary_text"] for s in batch_steps)
-    prompt = (
-        "You are a senior Manufacturing & Quality Process Engineer creating a Process FMEA (PFMEA) in English.\n"
-        "Analyze each of the following Assembly-Work Manager (AWM) E-SOP steps.\n"
-        "For EACH step:\n"
-        "1. Return its exact step_id.\n"
-        "2. Provide process_step (Step code, operation, Part Numbers, JIG No, Torque).\n"
-        "3. Provide requirements (assembly specs, quantities, critical checks).\n"
-        "4. Generate 2 to 3 realistic Potential Failure Modes with Effects, Causes, Prevention Controls, and Detection Controls in English.\n"
-        "Be concise, practical, and specific to the parts and operations listed."
+    combined_steps_text = "\n\n---\n\n".join(
+        [f"STEP {idx+1} ({s['code']}):\n{s['raw_text']}" for idx, s in enumerate(batch_steps)]
     )
+
+    prompt = f"""
+    You are a senior Manufacturing & Quality Process Engineer creating a Process FMEA (PFMEA) in English.
+    Analyze the following {len(batch_steps)} Assembly-Work Manager (AWM) E-SOP steps.
+
+    For EACH step provided:
+    1. Keep the exact `step_code` (e.g., S0001).
+    2. `process_step`: Format cleanly as "{batch_steps[0]['code']} (Seq ...): Operation | Part No: ...".
+    3. `requirements`: Exact assembly specs, quantities, JIG, or torque requirements.
+    4. Generate 2 to 3 specific, practical `failure_modes` for that step, each with clear failure_effect, failure_cause, prevention_controls, and detection_controls in concise engineering English.
+
+    E-SOP Steps Input:
+    {combined_steps_text}
+    """
 
     for attempt in range(3):
         try:
             response = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=[prompt, combined_text],
+                model=PRIMARY_MODEL,
+                contents=[prompt],
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=BatchPFMEAResponse,
                     temperature=0.2,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
                 ),
             )
             data = json.loads(response.text)
             rows_out = []
             for step_obj in data.get("steps", []):
+                p_step = step_obj.get("process_step", "")
+                req = step_obj.get("requirements", "")
                 fms = step_obj.get("failure_modes", [])
                 for idx, fm in enumerate(fms):
                     rows_out.append({
-                        "Process Step / Function": step_obj["process_step"] if idx == 0 else "",
-                        "Requirements": step_obj["requirements"] if idx == 0 else "",
-                        "Potential Failure Mode": fm["failure_mode"],
-                        "Potential Effects of Failure": fm["failure_effect"],
+                        "Process Step / Function": p_step if idx == 0 else "",
+                        "Requirements": req if idx == 0 else "",
+                        "Potential Failure Mode": fm.get("failure_mode", ""),
+                        "Potential Effects of Failure": fm.get("failure_effect", ""),
                         "Severity": None,
                         "Classification": "",
-                        "Potential Causes of Failure": fm["failure_cause"],
+                        "Potential Causes of Failure": fm.get("failure_cause", ""),
                         "Occurrence": None,
-                        "Current Process Controls (Prevention)": fm["prevention_controls"],
-                        "Current Process Controls (Detection)": fm["detection_controls"],
+                        "Current Process Controls (Prevention)": fm.get("prevention_controls", ""),
+                        "Current Process Controls (Detection)": fm.get("detection_controls", ""),
                         "Detection": None,
                         "RPN": None,
+                        "_group_id": f"{step_obj.get('step_code', '')}_{p_step}",
                     })
-            return rows_out, None
+            return rows_out
         except Exception as e:
             err_str = str(e)
-            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                if attempt < 2:
-                    time.sleep(15)
-                    continue
-            return [], f"Gemini API Error: {err_str}"
-    return [], "Rate limit exceeded during batch."
+            if ("429" in err_str or "RESOURCE_EXHAUSTED" in err_str) and attempt < 2:
+                time.sleep(10)
+                continue
+            raise RuntimeError(f"Gemini API Error: {err_str}")
 
-# --- Sidebar: API Key & Settings ---
+# --- Helper: Build Clean Excel with Merged Step Cells ---
+def build_formatted_excel(df: pd.DataFrame) -> bytes:
+    clean_df = df.copy()
+    group_ids = clean_df["_group_id"].tolist() if "_group_id" in clean_df.columns else [None] * len(clean_df)
+    if "_group_id" in clean_df.columns:
+        clean_df = clean_df.drop(columns=["_group_id"])
+
+    clean_df = clean_df.fillna("")
+    output = io.BytesIO()
+
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        clean_df.to_excel(writer, index=False, sheet_name="PFMEA")
+        ws = writer.sheets["PFMEA"]
+
+        header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True, size=10)
+        body_font = Font(size=10)
+        thin_side = Side(style="thin", color="BFBFBF")
+        cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+        # Style Header Row
+        for cell in ws[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = cell_border
+        ws.row_dimensions[1].height = 28
+
+        # Style Body Rows
+        for row_idx in range(2, len(clean_df) + 2):
+            for col_idx in range(1, len(clean_df.columns) + 1):
+                c = ws.cell(row=row_idx, column=col_idx)
+                c.font = body_font
+                c.border = cell_border
+                c.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+
+        # Merge Columns A (1) and B (2) vertically for grouped failure modes of the same step
+        if any(group_ids):
+            start_row = 2
+            while start_row <= len(group_ids) + 1:
+                curr_gid = group_ids[start_row - 2]
+                end_row = start_row
+                while (
+                    end_row + 1 <= len(group_ids) + 1
+                    and curr_gid is not None
+                    and group_ids[end_row - 1] == curr_gid
+                ):
+                    end_row += 1
+
+                if end_row > start_row:
+                    ws.merge_cells(start_row=start_row, start_column=1, end_row=end_row, end_column=1)
+                    ws.merge_cells(start_row=start_row, start_column=2, end_row=end_row, end_column=2)
+                start_row = end_row + 1
+
+        # Set readable column widths
+        col_widths = {
+            "A": 36,
+            "B": 32,
+            "C": 28,
+            "D": 28,
+            "E": 10,
+            "F": 14,
+            "G": 30,
+            "H": 12,
+            "I": 32,
+            "J": 32,
+            "K": 11,
+            "L": 10,
+        }
+        for col_letter, width in col_widths.items():
+            ws.column_dimensions[col_letter].width = width
+
+        ws.freeze_panes = "A2"
+
+    return output.getvalue()
+
+# --- Sidebar Settings ---
 with st.sidebar:
     st.header("⚙️ Settings")
-    default_key = ""
-    try:
-        if "GEMINI_API_KEY" in st.secrets:
-            default_key = st.secrets["GEMINI_API_KEY"]
-    except Exception:
-        pass
-
-    api_key = st.text_input(
-        "Google Gemini API Key",
-        value=default_key,
+    sidebar_api_key = st.text_input(
+        "Google Gemini API Key (optional if set in Secrets)",
         type="password",
-        help="Loaded automatically from Streamlit Secrets if configured.",
     )
+    st.caption(f"Active AI Model: `{PRIMARY_MODEL}`")
 
-    append_mode = st.radio(
-        "Single-Step Table Mode",
-        ["Append to existing rows (Build full sheet)", "Replace table (Single step copy-paste)"],
-        index=0,
-    )
-
-    if st.button("🗑️ Clear Single-Step Table"):
+    if st.button("🗑️ Reset Single-Step Table"):
         st.session_state.pfmea_df = pd.DataFrame(columns=COLUMNS)
         st.rerun()
 
-# --- Main UI ---
+# --- Main Interface ---
 st.title("🏭 AWM E-SOP → PFMEA Generator (English)")
 
-tab_zip, tab_image = st.tabs(["📦 Option 1: Upload E-SOP ZIP Package", "🖼️ Option 2: Upload AWM Screenshot"])
+tab_zip, tab_img = st.tabs(["📦 Option 1: Upload E-SOP ZIP Package", "🖼️ Option 2: Upload AWM Screenshot"])
 
-# TAB 1: ZIP Package Mode
+# ==========================================
+# TAB 1: E-SOP ZIP Package (Batch + Single)
+# ==========================================
 with tab_zip:
     uploaded_zip = st.file_uploader("Upload your zipped E-SOP folder (e.g., ep163 esop.zip)", type=["zip"])
     if uploaded_zip is not None:
         if st.button("📂 Load All Steps from ZIP", type="primary"):
-            with st.spinner("Parsing awm_data XML & indexing diagrams..."):
-                steps_list, images_dict = parse_awm_zip(uploaded_zip)
-                st.session_state.awm_steps = steps_list
-                st.session_state.awm_images = images_dict
-                if steps_list:
-                    st.success(f"Loaded {len(steps_list)} steps and {len(images_dict)} diagrams!")
+            with st.spinner("Parsing awm_data XML & diagrams..."):
+                steps = parse_awm_zip(uploaded_zip)
+                if steps:
+                    st.session_state.awm_steps = steps
+                    st.session_state.step_index = 0
+                    st.success(f"Loaded {len(steps)} assembly steps!")
                 else:
-                    st.warning("No steps found inside ZIP. Try Option 2 (Screenshot Upload).")
+                    st.error("Could not find awm_data XML inside the uploaded ZIP.")
 
     if st.session_state.awm_steps:
-        steps_list = st.session_state.awm_steps
-        total_steps = len(steps_list)
+        steps = st.session_state.awm_steps
+        st.divider()
 
-        mode_choice = st.radio(
+        gen_mode = st.radio(
             "Choose Generation Mode:",
-            ["🚀 Batch Generate (All Steps or Range → Instant Merged Excel)", "🔍 Single Step Generate (With CAD Diagram Preview)"],
+            [
+                "🚀 Batch Generate (All Steps or Custom Range → Direct Excel Download)",
+                "🎯 Single Step Mode (Inspect Diagram & Edit Live)",
+            ],
             horizontal=True,
         )
 
-        st.divider()
+        # --- MODE A: BATCH GENERATE ---
+        if gen_mode.startswith("🚀"):
+            st.subheader("🚀 Batch Generate PFMEA to Excel")
 
-        # --- BATCH GENERATE MODE ---
-        if mode_choice.startswith("🚀"):
-            st.subheader("🚀 Batch PFMEA Generator → Merged Excel")
-            col_r1, col_r2, col_r3 = st.columns([1, 1, 1])
+            col_r1, col_r2, col_r3 = st.columns([1, 1, 2])
             with col_r1:
-                start_idx = st.number_input("Start Step # (1-based)", min_value=1, max_value=total_steps, value=1, step=1)
+                start_idx = st.number_input("Start Step # (1-based)", min_value=1, max_value=len(steps), value=1)
             with col_r2:
-                end_idx = st.number_input("End Step #", min_value=1, max_value=total_steps, value=total_steps, step=1)
+                end_idx = st.number_input("End Step # (1-based)", min_value=1, max_value=len(steps), value=len(steps))
             with col_r3:
-                batch_size = st.selectbox("Steps per AI Batch", [10, 15, 20], index=1, help="Larger batches finish faster.")
+                skip_no_parts = st.checkbox(
+                    "Skip transition/check steps without parts (faster & cleaner)",
+                    value=False,
+                )
 
-            selected_slice = steps_list[int(start_idx) - 1 : int(end_idx)]
-            num_selected = len(selected_slice)
-            est_batches = max(1, (num_selected + batch_size - 1) // batch_size)
-            est_seconds = est_batches * 4
-            st.caption(f"Selected **{num_selected} steps** ({est_batches} AI batches) • Estimated time: **~{est_seconds // 60}m {est_seconds % 60}s**")
+            selected_slice = steps[int(start_idx) - 1 : int(end_idx)]
+            if skip_no_parts:
+                selected_slice = [s for s in selected_slice if s["has_parts"]]
 
-            if st.button("⚡ Start Batch Generate & Build Merged Excel", type="primary"):
+            batch_size = 15
+            total_batches = max(1, (len(selected_slice) + batch_size - 1) // batch_size)
+            est_seconds = total_batches * 4
+            st.info(
+                f"Ready to process **{len(selected_slice)} steps** in **{total_batches} batch(es)** "
+                f"(Estimated time: **~{est_seconds // 60}m {est_seconds % 60}s**). "
+                f"Each step's cells will be merged vertically in Excel."
+            )
+
+            if st.button("⚡ Start Batch Generation", type="primary"):
+                api_key = get_api_key(sidebar_api_key)
                 if not api_key:
-                    st.error("Please enter your Google Gemini API Key in the left sidebar first.")
-                elif start_idx > end_idx:
-                    st.error("Start Step must be less than or equal to End Step.")
+                    st.error("Missing GEMINI_API_KEY. Please add it in Streamlit Secrets or the left sidebar.")
+                elif not selected_slice:
+                    st.warning("No steps selected in this range.")
                 else:
-                    st.session_state.batch_excel_bytes = None
-                    st.session_state.batch_summary = None
-
-                    progress_bar = st.progress(0.0)
-                    status_text = st.empty()
+                    progress_bar = st.progress(0)
+                    status_box = st.empty()
                     all_batch_rows = []
                     start_time = time.time()
                     had_error = False
 
-                    batches = [selected_slice[i : i + batch_size] for i in range(0, num_selected, batch_size)]
-                    total_b = len(batches)
+                    for b_idx in range(total_batches):
+                        chunk = selected_slice[b_idx * batch_size : (b_idx + 1) * batch_size]
+                        first_code = chunk[0]["code"]
+                        last_code = chunk[-1]["code"]
 
-                    for b_idx, batch in enumerate(batches):
                         elapsed = time.time() - start_time
                         if b_idx > 0:
                             avg_per_batch = elapsed / b_idx
-                            rem_sec = int(avg_per_batch * (total_b - b_idx))
-                            eta_str = f" | ETA: ~{rem_sec // 60}m {rem_sec % 60}s remaining"
+                            rem_sec = int(avg_per_batch * (total_batches - b_idx))
+                            eta_str = f"Est. remaining: ~{rem_sec // 60}m {rem_sec % 60}s"
                         else:
-                            eta_str = f" | Est. total: ~{est_seconds // 60}m {est_seconds % 60}s"
+                            eta_str = f"Est. total: ~{est_seconds // 60}m {est_seconds % 60}s"
 
-                        first_id = batch[0]["step_id"]
-                        last_id = batch[-1]["step_id"]
-                        pct = int((b_idx / total_b) * 100)
-                        status_text.info(f"⏳ Processing Batch {b_idx + 1}/{total_b} ({first_id} to {last_id}) — {pct}%{eta_str}")
+                        pct = int((b_idx / total_batches) * 100)
+                        progress_bar.progress(pct)
+                        status_box.info(
+                            f"⏳ Processing Batch {b_idx + 1}/{total_batches} ({first_code} to {last_code}) — {pct}% | {eta_str}"
+                        )
 
-                        rows, err = generate_batch_gemini(api_key, batch)
-                        if err:
-                            st.error(f"Stopped at Batch {b_idx + 1} ({first_id}–{last_id}): {err}")
+                        try:
+                            chunk_rows = generate_batch_steps_pfmea(api_key, chunk)
+                            all_batch_rows.extend(chunk_rows)
+                        except Exception as e:
+                            status_box.error(f"Stopped at Batch {b_idx + 1} ({first_code}–{last_code}): {e}")
                             had_error = True
                             break
 
-                        all_batch_rows.extend(rows)
-                        progress_bar.progress((b_idx + 1) / total_b)
-
-                        # Polite delay between batches to respect free-tier RPM limits
-                        if b_idx < total_b - 1:
-                            time.sleep(2.5)
-
                     if all_batch_rows:
-                        batch_df = pd.DataFrame(all_batch_rows, columns=COLUMNS)
-                        st.session_state.batch_excel_bytes = build_merged_excel(batch_df)
+                        progress_bar.progress(100)
                         total_elapsed = int(time.time() - start_time)
+                        batch_df = pd.DataFrame(all_batch_rows)
+                        excel_bytes = build_formatted_excel(batch_df)
+                        st.session_state.batch_excel_bytes = excel_bytes
                         st.session_state.batch_summary = {
-                            "steps_count": num_selected,
+                            "steps_count": len(selected_slice),
                             "rows_count": len(batch_df),
-                            "time_sec": total_elapsed,
+                            "elapsed": f"{total_elapsed // 60}m {total_elapsed % 60}s",
                             "partial": had_error,
                         }
                         if not had_error:
-                            status_text.success(f"✅ Completed 100%! Generated {len(batch_df)} PFMEA rows across {num_selected} steps in {total_elapsed // 60}m {total_elapsed % 60}s.")
+                            status_box.success(
+                                f"✅ Completed in {total_elapsed // 60}m {total_elapsed % 60}s! Generated {len(batch_df)} PFMEA rows."
+                            )
 
-            # Direct Excel Download Card Next to Summary (No heavy web table rendered)
+            # Direct Download Card (No heavy web table rendered)
             if st.session_state.batch_excel_bytes and st.session_state.batch_summary:
                 summ = st.session_state.batch_summary
                 st.divider()
-                col_info, col_btn = st.columns([2, 1])
-                with col_info:
+                dl_col1, dl_col2 = st.columns([3, 2])
+                with dl_col1:
                     st.success(
-                        f"📊 **Excel Ready:** {summ['rows_count']} PFMEA rows generated for **{summ['steps_count']} steps** "
-                        f"(Process Step & Requirements cells physically merged)."
+                        f"**Excel File Ready!** ({summ['rows_count']} failure mode rows generated in {summ['elapsed']}; "
+                        f"Process Step & Requirements cells merged per step)."
                     )
-                with col_btn:
+                with dl_col2:
                     st.download_button(
                         label="⬇️ Download Batch PFMEA (.xlsx)",
                         data=st.session_state.batch_excel_bytes,
@@ -507,119 +545,90 @@ with tab_zip:
                         use_container_width=True,
                     )
 
-        # --- SINGLE STEP MODE ---
+        # --- MODE B: SINGLE STEP MODE ---
         else:
-            if "step_idx" not in st.session_state or st.session_state.step_idx >= total_steps:
-                st.session_state.step_idx = 0
-
-            nav_prev, nav_select, nav_next = st.columns([1, 4, 1])
-            with nav_prev:
-                st.write("")
-                st.write("")
-                if st.button("⬅️ Previous", use_container_width=True, disabled=(st.session_state.step_idx <= 0)):
-                    st.session_state.step_idx -= 1
+            nav1, nav2, nav3 = st.columns([1, 4, 1])
+            with nav1:
+                if st.button("⬅️ Previous", use_container_width=True):
+                    st.session_state.step_index = max(0, st.session_state.step_index - 1)
                     st.rerun()
-
-            with nav_select:
-                labels = [s["label"] for s in steps_list]
-                chosen_label = st.selectbox(
-                    f"Select Process Step ({st.session_state.step_idx + 1} of {total_steps}):",
-                    labels,
-                    index=st.session_state.step_idx,
+            with nav3:
+                if st.button("Next ➡️", use_container_width=True):
+                    st.session_state.step_index = min(len(steps) - 1, st.session_state.step_index + 1)
+                    st.rerun()
+            with nav2:
+                labels = [s["label"] for s in steps]
+                chosen_idx = st.selectbox(
+                    "Select Step:",
+                    range(len(labels)),
+                    index=st.session_state.step_index,
+                    format_func=lambda i: labels[i],
+                    label_visibility="collapsed",
                 )
-                new_idx = labels.index(chosen_label)
-                if new_idx != st.session_state.step_idx:
-                    st.session_state.step_idx = new_idx
-                    st.rerun()
+                st.session_state.step_index = chosen_idx
 
-            with nav_next:
-                st.write("")
-                st.write("")
-                if st.button("Next ➡️", use_container_width=True, disabled=(st.session_state.step_idx >= total_steps - 1)):
-                    st.session_state.step_idx += 1
-                    st.rerun()
-
-            step_info = steps_list[st.session_state.step_idx]
-            selected_step_text = step_info["summary_text"]
-            selected_step_image = None
-
-            prev_col1, prev_col2 = st.columns([1, 1])
-            with prev_col1:
-                st.caption("Extracted Step Details:")
-                st.text_area("Step Content", value=selected_step_text, height=220, disabled=True, label_visibility="collapsed")
-            with prev_col2:
-                matched_imgs = [fn for fn in step_info["img_files"] if fn in st.session_state.awm_images]
-                if matched_imgs:
-                    st.caption(f"Step Diagram ({matched_imgs[0]}):")
-                    selected_step_image = Image.open(io.BytesIO(st.session_state.awm_images[matched_imgs[0]]))
-                    st.image(selected_step_image, use_container_width=True)
+            curr_step = steps[st.session_state.step_index]
+            c_txt, c_img = st.columns([1, 1])
+            step_pil_img = None
+            with c_txt:
+                st.text_area("Step Info", value=curr_step["raw_text"], height=210, disabled=True)
+            with c_img:
+                if curr_step["img_bytes"]:
+                    step_pil_img = Image.open(io.BytesIO(curr_step["img_bytes"]))
+                    st.image(step_pil_img, caption=curr_step["img_name"], use_container_width=True)
                 else:
-                    st.info("No diagram image attached to this specific step.")
+                    st.info("No diagram image linked to this step.")
 
-            fast_text_only = st.checkbox(
-                "⚡ Fast Text-Only Mode (Skip sending diagram image for ~2 sec generation)",
-                value=True,
-            )
+            fast_text_only = st.checkbox("⚡ Fast Text-Only Mode (skip sending diagram image)", value=False)
 
-            if st.button("⚡ Generate PFMEA for Selected Step", type="primary", key=f"gen_btn_{st.session_state.step_idx}"):
+            if st.button("⚡ Generate PFMEA for This Step", type="primary"):
+                api_key = get_api_key(sidebar_api_key)
                 if not api_key:
-                    st.error("Please enter your Google Gemini API Key in the left sidebar first.")
+                    st.error("Missing GEMINI_API_KEY. Please add it in Streamlit Secrets or the left sidebar.")
                 else:
-                    img_to_send = None if fast_text_only else selected_step_image
-                    with st.spinner(f"Generating PFMEA for {step_info['step_id']}..."):
-                        generated_df, err = generate_single_step_gemini(api_key, selected_step_text, img_to_send)
-                        if err:
-                            st.error(err)
-                        elif not generated_df.empty:
-                            if append_mode.startswith("Append"):
-                                st.session_state.pfmea_df = pd.concat([st.session_state.pfmea_df, generated_df], ignore_index=True)
-                            else:
-                                st.session_state.pfmea_df = generated_df
+                    with st.spinner(f"Generating PFMEA for {curr_step['code']}..."):
+                        try:
+                            img_to_send = None if fast_text_only else step_pil_img
+                            new_df = generate_single_step_pfmea(api_key, curr_step["raw_text"], img_to_send)
+                            new_df["_group_id"] = f"{curr_step['code']}_{time.time()}"
+                            st.session_state.pfmea_df = pd.concat([st.session_state.pfmea_df, new_df], ignore_index=True)
                             st.rerun()
+                        except Exception as e:
+                            st.error(str(e))
 
+# ==========================================
 # TAB 2: Screenshot Upload Mode
-with tab_image:
-    st.info("Tip: Press **Win + Shift + S** on your AWM screen, upload the screenshot below, and click Generate.")
+# ==========================================
+with tab_img:
     uploaded_img = st.file_uploader("Upload AWM Step Screenshot (.png, .jpg)", type=["png", "jpg", "jpeg"])
-    extra_notes = st.text_input("Optional extra context (e.g., Step number or special requirement)")
-
+    extra_notes = st.text_input("Optional extra context (e.g., Step code or special requirement)")
     if uploaded_img:
         img_preview = Image.open(uploaded_img)
-        st.image(img_preview, caption="Uploaded AWM Screen", width=650)
-
+        st.image(img_preview, width=600)
         if st.button("⚡ Generate PFMEA from Screenshot", type="primary"):
+            api_key = get_api_key(sidebar_api_key)
             if not api_key:
-                st.error("Please enter your Google Gemini API Key in the left sidebar first.")
+                st.error("Missing GEMINI_API_KEY.")
             else:
-                with st.spinner("Reading AWM screen and drafting PFMEA rows..."):
-                    generated_df, err = generate_single_step_gemini(api_key, extra_notes, img_preview)
-                    if err:
-                        st.error(err)
-                    elif not generated_df.empty:
-                        if append_mode.startswith("Append"):
-                            st.session_state.pfmea_df = pd.concat([st.session_state.pfmea_df, generated_df], ignore_index=True)
-                        else:
-                            st.session_state.pfmea_df = generated_df
+                with st.spinner("Analyzing screenshot..."):
+                    try:
+                        new_df = generate_single_step_pfmea(api_key, extra_notes, img_preview)
+                        new_df["_group_id"] = f"IMG_{time.time()}"
+                        st.session_state.pfmea_df = pd.concat([st.session_state.pfmea_df, new_df], ignore_index=True)
                         st.rerun()
+                    except Exception as e:
+                        st.error(str(e))
 
-# --- Single-Step Editable Table & Copy/Export ---
+# --- Single-Step Interactive Table (Only shown if Single Step rows exist) ---
 if not st.session_state.pfmea_df.empty:
     st.divider()
-    st.subheader(f"📋 Single-Step PFMEA Worksheet ({len(st.session_state.pfmea_df)} rows)")
-
-    column_config = {
-        "Severity": st.column_config.NumberColumn("Severity", min_value=1, max_value=10, step=1),
-        "Occurrence": st.column_config.NumberColumn("Occurrence", min_value=1, max_value=10, step=1),
-        "Detection": st.column_config.NumberColumn("Detection", min_value=1, max_value=10, step=1),
-        "RPN": st.column_config.NumberColumn("RPN (Auto)", disabled=True),
-    }
-
+    st.subheader("📋 Single-Step PFMEA Worksheet")
+    display_cols = [c for c in COLUMNS if c in st.session_state.pfmea_df.columns]
     edited_df = st.data_editor(
-        st.session_state.pfmea_df,
-        column_config=column_config,
+        st.session_state.pfmea_df[display_cols],
         num_rows="dynamic",
         use_container_width=True,
-        height=380,
+        height=350,
     )
 
     def calc_rpn(row):
@@ -628,42 +637,14 @@ if not st.session_state.pfmea_df.empty:
         return None
 
     edited_df["RPN"] = edited_df.apply(calc_rpn, axis=1)
+    if "_group_id" in st.session_state.pfmea_df.columns and len(edited_df) == len(st.session_state.pfmea_df):
+        edited_df["_group_id"] = st.session_state.pfmea_df["_group_id"]
     st.session_state.pfmea_df = edited_df
 
-    tsv_buffer = io.StringIO()
-    export_clean = edited_df.fillna("")
-    export_clean.to_csv(tsv_buffer, sep="\t", index=False, header=False)
-    tsv_string = json.dumps(tsv_buffer.getvalue())
-
-    col_copy, col_dl = st.columns([1, 1])
-
-    with col_copy:
-        components.html(
-            f"""
-            <button onclick='navigator.clipboard.writeText({tsv_string}).then(() => {{
-                this.innerText = "✅ Copied! Now press Ctrl+V in Excel";
-                setTimeout(() => this.innerText = "📋 Copy Rows for Excel (Ctrl+V)", 3000);
-            }})' style="
-                background-color: #1f77b4;
-                color: white;
-                border: none;
-                padding: 10px 18px;
-                border-radius: 6px;
-                font-size: 15px;
-                font-weight: 600;
-                cursor: pointer;
-                width: 100%;
-            ">📋 Copy Rows for Excel (Ctrl+V)</button>
-            """,
-            height=50,
-        )
-
-    with col_dl:
-        merged_single_bytes = build_merged_excel(edited_df)
-        st.download_button(
-            label="⬇️ Download Merged Excel (.xlsx)",
-            data=merged_single_bytes,
-            file_name="PFMEA_Single_Merged.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-        )
+    single_excel = build_formatted_excel(edited_df)
+    st.download_button(
+        label="⬇️ Download Single-Step PFMEA (.xlsx)",
+        data=single_excel,
+        file_name="PFMEA_SingleSteps_Merged.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
