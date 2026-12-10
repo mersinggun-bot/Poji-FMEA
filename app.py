@@ -14,7 +14,7 @@ from google import genai
 from google.genai import types
 from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
 
-st.set_page_config(page_title="AWM E-SOP to PFMEA Generator", layout="wide")
+st.set_page_config(page_title="AWM E-SOP to PojiFMEA Generator", layout="wide")
 
 PRIMARY_MODEL = "gemini-3.5-flash-lite"
 
