@@ -395,7 +395,7 @@ with st.sidebar:
         st.rerun()
 
 # --- Main UI ---
-st.title("🏭 AWM E-SOP → PFMEA Generator (English)")
+st.title("🏭 AWM E-SOP → PojiFMEA Generator (English)")
 
 tab_zip, tab_image = st.tabs(["📦 Option 1: Upload E-SOP ZIP Package", "🖼️ Option 2: Upload AWM Screenshot"])
 
