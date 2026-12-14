@@ -249,19 +249,30 @@ def call_gemini_with_retry(client, contents, schema_cls, max_retries: int = 5):
             raise e
 
 # --- Helper: Single Step Call ---
-def generate_pfmea_single(api_key: str, step_text: str, image_obj=None):
+def generate_pfmea_single(api_key: str, step_text: str, image_obj=None, engineer_level: str = "Senior Engineer"):
     clean_key = api_key.strip()
     client = genai.Client(api_key=clean_key)
 
-    prompt = """
-    You are a senior Manufacturing & Quality Process Engineer creating a Process FMEA (PFMEA) in English.
+    if engineer_level == "Senior Engineer":
+        persona_instruction = """
+        You are a senior Manufacturing & Quality Process Engineer creating a thorough, audit-ready Process FMEA (PFMEA) in English.
+        3. Generate 2 to 3 realistic, deeply specific Potential Failure Modes tailored to the exact nuances of this step (e.g., exact missing component/chemical, wrong quantity, mis-positioning on jig, improper seating/screwing torque).
+        4. Provide detailed, step-specific Potential Effects of Failure, Potential Causes of Failure, Current Process Controls (Prevention), Current Process Controls (Detection), and practical Recommended Actions.
+        """
+    else:
+        persona_instruction = """
+        You are a standard line Manufacturing Engineer creating a practical, routine Process FMEA (PFMEA) in English.
+        3. Generate 1 to 2 straightforward, standard Potential Failure Modes for this step using common shop-floor templates (e.g., for screw fastening use standard 'Missing screw / Loose screw'; for PCB breaking use standard 'PCB crack / Damaged edge'; for general assembly use 'Wrong part / Improper seating'). Keep descriptions short and standard rather than overly detailed.
+        4. Provide concise, standard Potential Effects of Failure, Potential Causes of Failure, Current Process Controls (Prevention), Current Process Controls (Detection), and basic Recommended Actions (e.g., 'Follow WI', 'Operator visual check').
+        """
+
+    prompt = f"""
+    {persona_instruction}
     Analyze the provided Assembly-Work Manager (AWM) E-SOP step information and/or diagram image.
 
     Extract & Draft:
     1. Process Step / Function: Include the Step Code, Sequence No, Work operation, Part Numbers/Names, JIG No, and Torque specs if shown.
     2. Requirements: Exact assembly specs, quantities, and any callout instructions (e.g., yellow callout boxes on CAD diagrams).
-    3. Generate 2 to 3 realistic, specific Potential Failure Modes for this exact step (e.g., missing part/chemical, wrong quantity, mis-positioning on jig, improper seating/screwing).
-    4. Provide clear Potential Effects of Failure, Potential Causes of Failure, Current Process Controls (Prevention), Current Process Controls (Detection), and practical Recommended Actions (such as updating WI/E-SOP, adding Pokayoke checks, or daily equipment verification) in concise manufacturing English.
     """
 
     contents = [prompt]
@@ -390,6 +401,14 @@ with st.sidebar:
     st.caption(f"Model: `{PRIMARY_MODEL}`")
     st.divider()
 
+    engineer_level = st.radio(
+        "FMEA Detail Level",
+        options=["Senior Engineer", "Engineer"],
+        index=0,
+        help="Senior Engineer: Detailed, unique analysis for every step. Engineer: Simpler, standardized answers that reuse the same FMEA for repeated operations (e.g., PCB Breaking, Fasten Screw)."
+    )
+    st.divider()
+
     if st.button("🗑️ Clear Single-Step Table"):
         st.session_state.pfmea_df = pd.DataFrame(columns=COLUMNS)
         st.rerun()
@@ -449,8 +468,8 @@ with tab_zip:
         est_str = f"~{est_mins}m {est_secs}s" if est_mins > 0 else f"~{est_secs}s"
 
         st.info(
-            f"Ready to process **{len(selected_slice)} steps** in **{num_batches} batch(es)** "
-            f"(Estimated time: **{est_str}**). Process Step & Requirements cells will be merged vertically in Excel, and Recommended Actions will be filled automatically."
+            f"Ready to process **{len(selected_slice)} steps** in **{num_batches} batch(es)** under **{engineer_level}** mode "
+            f"(Estimated time: **{est_str}**). Process Step & Requirements cells will be merged vertically in Excel."
         )
 
         if st.button("⚡ Start Batch Generation", type="primary", disabled=(len(selected_slice) == 0)):
@@ -491,22 +510,46 @@ with tab_zip:
                         info = st.session_state.awm_steps[lbl]
                         steps_payload.append(f"=== STEP_ID: {info['step_id']} ===\n{info['raw_text']}")
 
-                    batch_prompt = f"""
-                    You are a senior Manufacturing & Quality Process Engineer creating a Process FMEA (PFMEA) in English.
-                    Below are {len(chunk_labels)} consecutive steps from an Assembly-Work Manager (AWM) E-SOP.
+                    if engineer_level == "Senior Engineer":
+                        batch_role_prompt = f"""
+                        You are a senior Manufacturing & Quality Process Engineer creating a comprehensive Process FMEA (PFMEA) in English.
+                        Below are {len(chunk_labels)} consecutive steps from an Assembly-Work Manager (AWM) E-SOP.
 
-                    For EACH step provided:
-                    1. Use the exact `step_id` shown after `STEP_ID:`.
-                    2. Create 2 to 3 realistic, specific Potential Failure Modes per step (e.g., missing part/chemical, wrong quantity, mis-positioning on jig, improper seating/screwing).
-                    3. Provide concise, practical English entries for:
-                       - `process_step`: Step code, sequence, operation, part numbers, JIG/Torque info
-                       - `requirements`: Assembly specifications and quantities
-                       - `failure_mode`: What could go wrong
-                       - `failure_effect`: Impact on the assembly or end customer
-                       - `failure_cause`: Root cause (operator, jig, machine, material)
-                       - `prevention_controls`: Current prevention controls (WI, Pokayoke, daily check)
-                       - `detection_controls`: Current detection controls (visual inspection, sensor, check)
-                       - `recommended_actions`: Practical corrective/preventive actions (e.g., Add instruction in WI/E-SOP, Pokayoke verification, daily parameter check)
+                        For EACH step provided:
+                        1. Use the exact `step_id` shown after `STEP_ID:`.
+                        2. Create 2 to 3 realistic, deeply specific Potential Failure Modes tailored to that exact step (e.g., exact missing part/chemical, wrong quantity, mis-positioning on jig, improper seating/screwing).
+                        3. Provide thorough, step-specific English entries for:
+                           - `process_step`: Step code, sequence, operation, part numbers, JIG/Torque info
+                           - `requirements`: Assembly specifications and quantities
+                           - `failure_mode`: Specific failure mode for this step
+                           - `failure_effect`: Detailed impact on the assembly or end customer
+                           - `failure_cause`: Specific root cause (operator, jig, machine, material)
+                           - `prevention_controls`: Current prevention controls (WI, Pokayoke, daily check)
+                           - `detection_controls`: Current detection controls (visual inspection, sensor, check)
+                           - `recommended_actions`: Practical corrective/preventive actions (e.g., Add instruction in WI/E-SOP, Pokayoke verification, daily parameter check)
+                        """
+                    else:
+                        batch_role_prompt = f"""
+                        You are a standard line Manufacturing Engineer creating a practical, routine Process FMEA (PFMEA) in English.
+                        Below are {len(chunk_labels)} consecutive steps from an Assembly-Work Manager (AWM) E-SOP.
+
+                        For EACH step provided:
+                        1. Use the exact `step_id` shown after `STEP_ID:`.
+                        2. Create 1 to 2 concise, standard Potential Failure Modes per step.
+                        3. IMPORTANT - REUSE STANDARD ANSWERS FOR REPEATED PROCESSES: If multiple steps perform similar routine operations (such as multiple 'PCB Breaking', 'Fasten Screw', 'Cable Connection', 'Label Sticking', or 'Visual Check' steps), reuse the exact same standardized `failure_mode`, `failure_effect`, `failure_cause`, `prevention_controls`, `detection_controls`, and `recommended_actions` across those similar steps instead of writing unique variations.
+                        4. Keep the wording short, simple, and shop-floor standard:
+                           - `process_step`: Step code, sequence, operation, part numbers
+                           - `requirements`: Basic assembly requirement
+                           - `failure_mode`: Standard failure mode (e.g., Missing screw, PCB crack, Wrong part)
+                           - `failure_effect`: Simple impact (e.g., Part loose, Functional failure, NG assembly)
+                           - `failure_cause`: Common cause (e.g., Operator miss, Improper handling)
+                           - `prevention_controls`: Standard prevention (e.g., Follow WI / E-SOP, Operator training)
+                           - `detection_controls`: Standard detection (e.g., Operator self-check, Visual inspection)
+                           - `recommended_actions`: Simple action (e.g., Follow WI, Remind operator during briefing)
+                        """
+
+                    batch_prompt = f"""
+                    {batch_role_prompt}
 
                     E-SOP STEPS DATA:
                     {chr(10).join(steps_payload)}
@@ -573,9 +616,9 @@ with tab_zip:
                         )
                     else:
                         progress_bar.progress(100)
-                        status_box.success(f"🎉 Completed all {len(selected_slice)} steps in {el_str}!")
+                        status_box.success(f"🎉 Completed all {len(selected_slice)} steps in {el_str} ({engineer_level} mode)!")
                         st.session_state.batch_status_msg = (
-                            f"Excel File Ready! ({len(all_batch_rows)} failure mode rows generated in {el_str}; Process Step & Requirements cells merged per step)."
+                            f"Excel File Ready! ({len(all_batch_rows)} failure mode rows generated in {el_str} [{engineer_level}]; cells merged)."
                         )
 
         # Display Download Button immediately next to completion message (no heavy web table)
@@ -584,10 +627,11 @@ with tab_zip:
             with dl_col1:
                 st.success(st.session_state.batch_status_msg)
             with dl_col2:
+                file_suffix = "Senior" if engineer_level == "Senior Engineer" else "Standard"
                 st.download_button(
                     label="⬇️ Download Batch PFMEA (.xlsx)",
                     data=st.session_state.batch_excel_bytes,
-                    file_name="PFMEA_Batch_Merged.xlsx",
+                    file_name=f"PFMEA_Batch_{file_suffix}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     type="primary",
                     use_container_width=True,
@@ -644,10 +688,10 @@ with tab_zip:
                 if not api_key:
                     st.error("Please configure your Google Gemini API Key first.")
                 else:
-                    with st.spinner(f"Analyzing {chosen_label}..."):
+                    with st.spinner(f"Analyzing {chosen_label} ({engineer_level} mode)..."):
                         try:
                             img_to_send = None if fast_text_only else selected_step_image
-                            generated_df = generate_pfmea_single(api_key, selected_step_text, img_to_send)
+                            generated_df = generate_pfmea_single(api_key, selected_step_text, img_to_send, engineer_level)
                             st.session_state.pfmea_df = pd.concat([st.session_state.pfmea_df, generated_df], ignore_index=True)
                             st.rerun()
                         except Exception as e:
@@ -669,9 +713,9 @@ with tab_image:
             if not api_key:
                 st.error("Please configure your Google Gemini API Key first.")
             else:
-                with st.spinner("Reading AWM screen and drafting PFMEA rows..."):
+                with st.spinner(f"Reading AWM screen and drafting PFMEA rows ({engineer_level} mode)..."):
                     try:
-                        generated_df = generate_pfmea_single(api_key, extra_notes, img_preview)
+                        generated_df = generate_pfmea_single(api_key, extra_notes, img_preview, engineer_level)
                         st.session_state.pfmea_df = pd.concat([st.session_state.pfmea_df, generated_df], ignore_index=True)
                         st.rerun()
                     except Exception as e:
