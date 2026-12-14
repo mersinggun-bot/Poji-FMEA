@@ -257,7 +257,7 @@ def clamp_rating(val, default=5):
         return default
 
 # --- Shared Rules for Scoring & Low-Cost Actions ---
-SCORING_AND_BUDGET_RULES = """
+SCORING_AND_BUDGET_RULES = '''
 SCORING & CLASSIFICATION RULES (MANDATORY FOR EVERY ROW):
 - `severity` (1-10): Realistic AIAG PFMEA severity (e.g., 7-8 for functional failure/line stop, 5-6 for rework/cosmetic/fit issue, 9-10 only for safety/fire/electrical shock hazards).
 - `classification`: Enter 'SC' if Severity is 7-8 (Significant Characteristic affecting fit/function), 'CC' if Severity is 9-10 (Critical/Safety Characteristic), or '' (empty string) for standard items (Severity 1-6).
@@ -271,7 +271,7 @@ STRICT ZERO/LOW-BUDGET RECOMMENDED ACTIONS RULE:
   * Adding simple mechanical fool-proofing (e.g., physical stopper pin, guide block, color-coded tape/marker on jig)
   * Operator One-Point Lesson (OPL) / daily line briefing reminder
   * First-piece buy-off check or self-check template/mark
-"""
+'''
 
 # --- Helper: Single Step Call ---
 def generate_pfmea_single(api_key: str, step_text: str, image_obj=None, engineer_level: str = "Senior Engineer"):
@@ -279,19 +279,19 @@ def generate_pfmea_single(api_key: str, step_text: str, image_obj=None, engineer
     client = genai.Client(api_key=clean_key)
 
     if engineer_level == "Senior Engineer":
-        persona_instruction = """
+        persona_instruction = '''
         You are a senior Manufacturing & Quality Process Engineer creating a thorough, audit-ready Process FMEA (PFMEA) in English.
         3. Generate 2 to 3 realistic, deeply specific Potential Failure Modes tailored to the exact nuances of this step (e.g., exact missing component/chemical, wrong quantity, mis-positioning on jig, improper seating/screwing torque).
         4. Provide detailed, step-specific Potential Effects of Failure, Potential Causes of Failure, Current Process Controls (Prevention), Current Process Controls (Detection), and low-cost Recommended Actions.
-        """
+        '''
     else:
-        persona_instruction = """
+        persona_instruction = '''
         You are a standard line Manufacturing Engineer creating a practical, routine Process FMEA (PFMEA) in English.
         3. Generate 1 to 2 straightforward, standard Potential Failure Modes for this step using common shop-floor templates (e.g., for screw fastening use standard 'Missing screw / Loose screw'; for PCB breaking use standard 'PCB crack / Damaged edge'; for general assembly use 'Wrong part / Improper seating'). Keep descriptions short and standard rather than overly detailed.
         4. Provide concise, standard Potential Effects of Failure, Potential Causes of Failure, Current Process Controls (Prevention), Current Process Controls (Detection), and basic low-cost Recommended Actions (e.g., 'Update WI callout', 'Operator visual self-check').
-        """
+        '''
 
-    prompt = f"""
+    prompt = f'''
     {persona_instruction}
     Analyze the provided Assembly-Work Manager (AWM) E-SOP step information and/or diagram image.
 
@@ -300,7 +300,7 @@ def generate_pfmea_single(api_key: str, step_text: str, image_obj=None, engineer
     2. Requirements: Exact assembly specs, quantities, and any callout instructions (e.g., yellow callout boxes on CAD diagrams).
 
     {SCORING_AND_BUDGET_RULES}
-    """
+    '''
 
     contents = [prompt]
     if step_text:
@@ -341,7 +341,7 @@ def generate_pfmea_single(api_key: str, step_text: str, image_obj=None, engineer
         })
     return pd.DataFrame(new_rows)
 
-# --- Helper: Build Formatted Excel with Physical Vertical Cell Merging ---
+# --- Helper: Build Formatted Excel with Dynamic Formulas & Physical Vertical Cell Merging ---
 def build_formatted_excel(df: pd.DataFrame) -> bytes:
     output = io.BytesIO()
     export_df = df.fillna("")
@@ -365,7 +365,7 @@ def build_formatted_excel(df: pd.DataFrame) -> bytes:
         # Center-align numeric & classification columns (E, F, H, K, L, P, Q, R, S)
         center_cols = {5, 6, 8, 11, 12, 16, 17, 18, 19}
 
-        # Style data cells
+        # Style data cells & inject live Excel formulas
         max_row = ws.max_row
         max_col = ws.max_column
         for r in range(2, max_row + 1):
@@ -376,6 +376,24 @@ def build_formatted_excel(df: pd.DataFrame) -> bytes:
                 else:
                     cell.alignment = Alignment(wrap_text=True, vertical="top", horizontal="left")
                 cell.border = cell_border
+
+            # Convert numeric strings to actual integers so Excel formulas calculate cleanly
+            for num_col in (5, 8, 11, 16, 17, 18):
+                val = ws.cell(row=r, column=num_col).value
+                if val not in (None, ""):
+                    try:
+                        ws.cell(row=r, column=num_col).value = int(float(val))
+                    except Exception:
+                        pass
+
+            # Column F (6): Dynamic Classification formula based on Severity (E)
+            ws.cell(row=r, column=6).value = f'=IF(ISNUMBER(E{r}),IF(E{r}>=9,"CC",IF(E{r}>=7,"SC","")),"")'
+
+            # Column L (12): Dynamic RPN formula = Severity (E) * Occurrence (H) * Detection (K)
+            ws.cell(row=r, column=12).value = f'=IF(COUNT(E{r},H{r},K{r})=3,E{r}*H{r}*K{r},"")'
+
+            # Column S (19): Dynamic New RPN formula = New Severity (P) * New Occurrence (Q) * New Detection (R)
+            ws.cell(row=r, column=19).value = f'=IF(COUNT(P{r},Q{r},R{r})=3,P{r}*Q{r}*R{r},"")'
 
         # Physically merge Column A (Process Step / Function) and Column B (Requirements)
         if max_row >= 2:
@@ -506,7 +524,7 @@ with tab_zip:
 
         st.info(
             f"Ready to process **{len(selected_slice)} steps** in **{num_batches} batch(es)** under **{engineer_level}** mode "
-            f"(Estimated time: **{est_str}**). Severity, Classification, Occurrence, Detection, RPN & Low-Cost Actions will be auto-filled."
+            f"(Estimated time: **{est_str}**). Excel file includes live formulas for **Classification**, **RPN**, and **New RPN**."
         )
 
         if st.button("⚡ Start Batch Generation", type="primary", disabled=(len(selected_slice) == 0)):
@@ -547,7 +565,7 @@ with tab_zip:
                         steps_payload.append(f"=== STEP_ID: {info['step_id']} ===\n{info['raw_text']}")
 
                     if engineer_level == "Senior Engineer":
-                        batch_role_prompt = f"""
+                        batch_role_prompt = f'''
                         You are a senior Manufacturing & Quality Process Engineer creating a comprehensive Process FMEA (PFMEA) in English.
                         Below are {len(chunk_labels)} consecutive steps from an Assembly-Work Manager (AWM) E-SOP.
 
@@ -567,9 +585,9 @@ with tab_zip:
                            - `detection_controls`: Current detection controls (visual inspection, self-check)
                            - `detection`: Integer 1-10
                            - `recommended_actions`: Zero/low-cost practical actions ONLY (e.g., Add callout/photo in WI/E-SOP, simple mechanical guide/stopper on jig, OPL briefing)
-                        """
+                        '''
                     else:
-                        batch_role_prompt = f"""
+                        batch_role_prompt = f'''
                         You are a standard line Manufacturing Engineer creating a practical, routine Process FMEA (PFMEA) in English.
                         Below are {len(chunk_labels)} consecutive steps from an Assembly-Work Manager (AWM) E-SOP.
 
@@ -590,16 +608,16 @@ with tab_zip:
                            - `detection_controls`: Standard detection (e.g., Operator self-check, Visual inspection)
                            - `detection`: Integer 1-10
                            - `recommended_actions`: Simple zero/low-cost action (e.g., Add visual note in WI, Remind operator during briefing, First-piece check)
-                        """
+                        '''
 
-                    batch_prompt = f"""
+                    batch_prompt = f'''
                     {batch_role_prompt}
 
                     {SCORING_AND_BUDGET_RULES}
 
                     E-SOP STEPS DATA:
                     {chr(10).join(steps_payload)}
-                    """
+                    '''
 
                     try:
                         resp = call_gemini_with_retry(client, [batch_prompt], BatchPFMEAResponse, max_retries=5)
@@ -661,13 +679,13 @@ with tab_zip:
                             f"⚠️ Partial Excel saved ({len(all_batch_rows)} rows up to {first_id}). Download below, then resume from the next step."
                         )
                         st.session_state.batch_status_msg = (
-                            f"Partial Excel Ready ({len(all_batch_rows)} rows saved before server pause; merged cells applied)."
+                            f"Partial Excel Ready ({len(all_batch_rows)} rows saved before server pause; live Excel formulas & merged cells applied)."
                         )
                     else:
                         progress_bar.progress(100)
                         status_box.success(f"🎉 Completed all {len(selected_slice)} steps in {el_str} ({engineer_level} mode)!")
                         st.session_state.batch_status_msg = (
-                            f"Excel File Ready! ({len(all_batch_rows)} failure mode rows generated in {el_str} [{engineer_level}]; cells merged)."
+                            f"Excel File Ready! ({len(all_batch_rows)} failure mode rows generated in {el_str} [{engineer_level}]; live formulas & merged cells included)."
                         )
 
         if st.session_state.batch_excel_bytes is not None:
@@ -778,6 +796,7 @@ if not st.session_state.pfmea_df.empty:
 
     column_config = {
         "Severity": st.column_config.NumberColumn("Severity", min_value=1, max_value=10, step=1),
+        "Classification": st.column_config.TextColumn("Classification (Auto)", disabled=True),
         "Occurrence": st.column_config.NumberColumn("Occurrence", min_value=1, max_value=10, step=1),
         "Detection": st.column_config.NumberColumn("Detection", min_value=1, max_value=10, step=1),
         "RPN": st.column_config.NumberColumn("RPN (Auto)", disabled=True),
@@ -795,26 +814,49 @@ if not st.session_state.pfmea_df.empty:
         height=350,
     )
 
+    def calc_classification(sev):
+        if pd.notna(sev):
+            s = int(sev)
+            if s >= 9:
+                return "CC"
+            elif s >= 7:
+                return "SC"
+        return ""
+
     def calc_rpn(row, s_c, o_c, d_c):
         if pd.notna(row[s_c]) and pd.notna(row[o_c]) and pd.notna(row[d_c]):
             return int(row[s_c] * row[o_c] * row[d_c])
         return None
 
+    edited_df["Classification"] = edited_df["Severity"].apply(calc_classification)
     edited_df["RPN"] = edited_df.apply(lambda r: calc_rpn(r, "Severity", "Occurrence", "Detection"), axis=1)
     edited_df["New RPN"] = edited_df.apply(lambda r: calc_rpn(r, "New Severity", "New Occurrence", "New Detection"), axis=1)
     st.session_state.pfmea_df = edited_df
 
-    tsv_buffer = io.StringIO()
-    export_clean = edited_df.fillna("")
-    export_clean.to_csv(tsv_buffer, sep="\t", index=False, header=False)
-    tsv_string = json.dumps(tsv_buffer.getvalue())
+    # Build TSV with live Excel formulas for Copy-Paste (Ctrl+V)
+    export_lines = []
+    for idx, row in edited_df.iterrows():
+        vals = []
+        for col_name in COLUMNS:
+            if col_name == "RPN":
+                vals.append("=RC[-7]*RC[-4]*RC[-1]")
+            elif col_name == "New RPN":
+                vals.append('=IF(COUNT(RC[-3]:RC[-1])=3,RC[-3]*RC[-2]*RC[-1],"")')
+            elif col_name == "Classification":
+                vals.append('=IF(ISNUMBER(RC[-1]),IF(RC[-1]>=9,"CC",IF(RC[-1]>=7,"SC","")),"")')
+            else:
+                v = row[col_name]
+                vals.append("" if pd.isna(v) else str(v).replace("\t", " ").replace("\n", " "))
+        export_lines.append("\t".join(vals))
+
+    tsv_string = json.dumps("\n".join(export_lines))
 
     col_copy, col_dl = st.columns([1, 1])
     with col_copy:
         components.html(
-            f"""
+            f'''
             <button onclick='navigator.clipboard.writeText({tsv_string}).then(() => {{
-                this.innerText = "✅ Copied! Now press Ctrl+V in Excel";
+                this.innerText = "✅ Copied with Formulas! Press Ctrl+V in Excel";
                 setTimeout(() => this.innerText = "📋 Copy Rows for Excel (Ctrl+V)", 3000);
             }})' style="
                 background-color: #1f77b4;
@@ -827,7 +869,7 @@ if not st.session_state.pfmea_df.empty:
                 cursor: pointer;
                 width: 100%;
             ">📋 Copy Rows for Excel (Ctrl+V)</button>
-            """,
+            ''',
             height=50,
         )
 
