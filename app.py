@@ -24,10 +24,14 @@ class PFMEARow(BaseModel):
     requirements: str = Field(description="Critical product/process requirements and diagram callouts")
     failure_mode: str = Field(description="Potential Failure Mode (what could go wrong at this step)")
     failure_effect: str = Field(description="Potential Effects of Failure on the assembly or end customer")
+    severity: int = Field(description="Severity score from 1 to 10 (1=no effect, 5=moderate rework/degradation, 7-8=loss of primary function/line stop, 9-10=safety/regulatory hazard)")
+    classification: str = Field(description="Special characteristic classification if applicable (e.g., 'CC' for Critical/Safety, 'SC' for Significant/Fit-Function, or '' if standard)")
     failure_cause: str = Field(description="Potential Causes of Failure (operator error, machine/jig issue, material)")
-    prevention_controls: str = Field(description="Current Process Controls (Prevention) such as Pokayoke, WI, or jig design")
-    detection_controls: str = Field(description="Current Process Controls (Detection) such as visual check, sensor, or inspection")
-    recommended_actions: str = Field(description="Practical Recommended Actions to prevent or detect the failure mode (e.g., Add in WI / E-SOP, Pokayoke check, daily air/jig verification)")
+    occurrence: int = Field(description="Occurrence score from 1 to 10 (1=nearly impossible, 2-3=low/isolated, 4-6=moderate/occasional, 7-10=high/frequent)")
+    prevention_controls: str = Field(description="Current Process Controls (Prevention) such as WI, E-SOP, operator training, or mechanical jig pin")
+    detection_controls: str = Field(description="Current Process Controls (Detection) such as operator visual check, self-check, or manual gauge")
+    detection: int = Field(description="Detection score from 1 to 10 (1=almost certain auto-stop, 2-4=good fixture/gauge check, 5-7=visual/manual check, 8-10=hard to detect visually)")
+    recommended_actions: str = Field(description="Low-cost, practical Recommended Actions ONLY (e.g., Update WI/E-SOP with visual callout, add simple mechanical stopper/pokayoke pin, one-point lesson, first-piece buy-off). NEVER suggest expensive sensors, vision cameras, barcode scanners, or automated machines.")
 
 class PFMEAResponse(BaseModel):
     rows: list[PFMEARow]
@@ -38,10 +42,14 @@ class BatchStepItem(BaseModel):
     requirements: str = Field(description="Critical product/process requirements")
     failure_mode: str = Field(description="Potential Failure Mode")
     failure_effect: str = Field(description="Potential Effects of Failure")
+    severity: int = Field(description="Severity score from 1 to 10")
+    classification: str = Field(description="Classification ('CC', 'SC', or '' if standard)")
     failure_cause: str = Field(description="Potential Causes of Failure")
+    occurrence: int = Field(description="Occurrence score from 1 to 10")
     prevention_controls: str = Field(description="Current Process Controls (Prevention)")
     detection_controls: str = Field(description="Current Process Controls (Detection)")
-    recommended_actions: str = Field(description="Practical Recommended Actions (e.g., Add in WI / E-SOP, Pokayoke check, daily parameter check)")
+    detection: int = Field(description="Detection score from 1 to 10")
+    recommended_actions: str = Field(description="Low-cost, practical Recommended Actions ONLY (e.g., Update WI/E-SOP, simple mechanical jig pin/stopper, operator briefing, first-piece check). NEVER suggest sensors, vision systems, scanners, or costly automation.")
 
 class BatchPFMEAResponse(BaseModel):
     items: list[BatchStepItem]
@@ -93,7 +101,6 @@ def parse_awm_zip(zip_bytes: bytes):
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
         all_files = zf.namelist()
 
-        # Build lookup for images inside awm_image or any image folder
         image_lookup = {}
         for f in all_files:
             lower_f = f.lower()
@@ -101,7 +108,6 @@ def parse_awm_zip(zip_bytes: bytes):
                 base = os.path.basename(f).lower()
                 image_lookup[base] = f
 
-        # Locate awm_data file (could be awm_data, awm_data.xml, awm_data.html, etc.)
         data_file = None
         for f in all_files:
             base = os.path.basename(f).lower()
@@ -144,7 +150,6 @@ def parse_awm_zip(zip_bytes: bytes):
                     if val:
                         extra_items.append(val)
 
-            # Track section dividers like ***** PCB BREAKING *****
             if name.startswith("***") and name.endswith("***"):
                 current_section = name.strip("* ").strip()
                 continue
@@ -152,21 +157,18 @@ def parse_awm_zip(zip_bytes: bytes):
             if not dspno and not name:
                 continue
 
-            # Extract parts used
             parts_list = []
             for up in step_tag.findall(".//usepart"):
                 els = [(e.text or "").strip() for e in up.findall("element") if (e.text or "").strip()]
                 if els:
                     parts_list.append(" | ".join(els))
 
-            # Extract detail / notes
             details_list = []
             for det in step_tag.findall(".//detail"):
                 det_text = "".join(det.itertext()).strip()
                 if det_text:
                     details_list.append(det_text)
 
-            # Extract associated diagram image filename
             img_zip_paths = []
             for tag_name in ("playname", "image"):
                 for el in step_tag.findall(f".//{tag_name}"):
@@ -176,7 +178,6 @@ def parse_awm_zip(zip_bytes: bytes):
                         if matched not in img_zip_paths:
                             img_zip_paths.append(matched)
 
-            # Build readable structured summary
             lines = []
             if current_section:
                 lines.append(f"Process Section: {current_section}")
@@ -200,7 +201,6 @@ def parse_awm_zip(zip_bytes: bytes):
             section_prefix = f"[{current_section}] " if current_section else ""
             label = f"{step_counter:03d}. {step_id} — {section_prefix}{name}"
 
-            # Deduplicate label if needed
             if label in steps_found:
                 label = f"{label} (Seq {seq_no})"
 
@@ -248,6 +248,31 @@ def call_gemini_with_retry(client, contents, schema_cls, max_retries: int = 5):
                 continue
             raise e
 
+# --- Helper: Clamp & Calculate S/O/D/RPN ---
+def clamp_rating(val, default=5):
+    try:
+        num = int(val)
+        return max(1, min(10, num))
+    except Exception:
+        return default
+
+# --- Shared Rules for Scoring & Low-Cost Actions ---
+SCORING_AND_BUDGET_RULES = """
+SCORING & CLASSIFICATION RULES (MANDATORY FOR EVERY ROW):
+- `severity` (1-10): Realistic AIAG PFMEA severity (e.g., 7-8 for functional failure/line stop, 5-6 for rework/cosmetic/fit issue, 9-10 only for safety/fire/electrical shock hazards).
+- `classification`: Enter 'SC' if Severity is 7-8 (Significant Characteristic affecting fit/function), 'CC' if Severity is 9-10 (Critical/Safety Characteristic), or '' (empty string) for standard items (Severity 1-6).
+- `occurrence` (1-10): Realistic likelihood based on current manual/jig controls (typically 2 to 5).
+- `detection` (1-10): Realistic detection rating based on current visual/manual checks (typically 4 to 7 for visual/operator self-check, 2-3 if physical jig prevents wrong fit).
+
+STRICT ZERO/LOW-BUDGET RECOMMENDED ACTIONS RULE:
+- NEVER recommend expensive equipment, automation, sensors, optical/vision cameras, barcode/QR scanners, laser systems, PLC interlocks, or new automated testers.
+- ONLY recommend zero-cost or very low-cost shop-floor actions such as:
+  * Adding clear warning callouts, arrows, or photos in the E-SOP / Work Instruction (WI)
+  * Adding simple mechanical fool-proofing (e.g., physical stopper pin, guide block, color-coded tape/marker on jig)
+  * Operator One-Point Lesson (OPL) / daily line briefing reminder
+  * First-piece buy-off check or self-check template/mark
+"""
+
 # --- Helper: Single Step Call ---
 def generate_pfmea_single(api_key: str, step_text: str, image_obj=None, engineer_level: str = "Senior Engineer"):
     clean_key = api_key.strip()
@@ -257,13 +282,13 @@ def generate_pfmea_single(api_key: str, step_text: str, image_obj=None, engineer
         persona_instruction = """
         You are a senior Manufacturing & Quality Process Engineer creating a thorough, audit-ready Process FMEA (PFMEA) in English.
         3. Generate 2 to 3 realistic, deeply specific Potential Failure Modes tailored to the exact nuances of this step (e.g., exact missing component/chemical, wrong quantity, mis-positioning on jig, improper seating/screwing torque).
-        4. Provide detailed, step-specific Potential Effects of Failure, Potential Causes of Failure, Current Process Controls (Prevention), Current Process Controls (Detection), and practical Recommended Actions.
+        4. Provide detailed, step-specific Potential Effects of Failure, Potential Causes of Failure, Current Process Controls (Prevention), Current Process Controls (Detection), and low-cost Recommended Actions.
         """
     else:
         persona_instruction = """
         You are a standard line Manufacturing Engineer creating a practical, routine Process FMEA (PFMEA) in English.
         3. Generate 1 to 2 straightforward, standard Potential Failure Modes for this step using common shop-floor templates (e.g., for screw fastening use standard 'Missing screw / Loose screw'; for PCB breaking use standard 'PCB crack / Damaged edge'; for general assembly use 'Wrong part / Improper seating'). Keep descriptions short and standard rather than overly detailed.
-        4. Provide concise, standard Potential Effects of Failure, Potential Causes of Failure, Current Process Controls (Prevention), Current Process Controls (Detection), and basic Recommended Actions (e.g., 'Follow WI', 'Operator visual check').
+        4. Provide concise, standard Potential Effects of Failure, Potential Causes of Failure, Current Process Controls (Prevention), Current Process Controls (Detection), and basic low-cost Recommended Actions (e.g., 'Update WI callout', 'Operator visual self-check').
         """
 
     prompt = f"""
@@ -273,6 +298,8 @@ def generate_pfmea_single(api_key: str, step_text: str, image_obj=None, engineer
     Extract & Draft:
     1. Process Step / Function: Include the Step Code, Sequence No, Work operation, Part Numbers/Names, JIG No, and Torque specs if shown.
     2. Requirements: Exact assembly specs, quantities, and any callout instructions (e.g., yellow callout boxes on CAD diagrams).
+
+    {SCORING_AND_BUDGET_RULES}
     """
 
     contents = [prompt]
@@ -286,19 +313,24 @@ def generate_pfmea_single(api_key: str, step_text: str, image_obj=None, engineer
 
     new_rows = []
     for idx, item in enumerate(data.get("rows", [])):
+        sev = clamp_rating(item.get("severity"), 6)
+        occ = clamp_rating(item.get("occurrence"), 3)
+        det = clamp_rating(item.get("detection"), 5)
+        rpn = sev * occ * det
+
         new_rows.append({
             "Process Step / Function": item["process_step"] if idx == 0 else "",
             "Requirements": item["requirements"] if idx == 0 else "",
             "Potential Failure Mode": item["failure_mode"],
             "Potential Effects of Failure": item["failure_effect"],
-            "Severity": None,
-            "Classification": "",
+            "Severity": sev,
+            "Classification": item.get("classification", ""),
             "Potential Causes of Failure": item["failure_cause"],
-            "Occurrence": None,
+            "Occurrence": occ,
             "Current Process Controls (Prevention)": item["prevention_controls"],
             "Current Process Controls (Detection)": item["detection_controls"],
-            "Detection": None,
-            "RPN": None,
+            "Detection": det,
+            "RPN": rpn,
             "Recommended Actions": item.get("recommended_actions", ""),
             "Responsibility & Target Completion Date": "",
             "Actions Taken & Completion Date": "",
@@ -330,17 +362,22 @@ def build_formatted_excel(df: pd.DataFrame) -> bytes:
             cell.border = cell_border
         ws.row_dimensions[1].height = 32
 
+        # Center-align numeric & classification columns (E, F, H, K, L, P, Q, R, S)
+        center_cols = {5, 6, 8, 11, 12, 16, 17, 18, 19}
+
         # Style data cells
         max_row = ws.max_row
         max_col = ws.max_column
         for r in range(2, max_row + 1):
             for c in range(1, max_col + 1):
                 cell = ws.cell(row=r, column=c)
-                cell.alignment = Alignment(wrap_text=True, vertical="top", horizontal="left")
+                if c in center_cols:
+                    cell.alignment = Alignment(wrap_text=True, vertical="top", horizontal="center")
+                else:
+                    cell.alignment = Alignment(wrap_text=True, vertical="top", horizontal="left")
                 cell.border = cell_border
 
         # Physically merge Column A (Process Step / Function) and Column B (Requirements)
-        # across consecutive rows where Process Step is blank (child failure modes of the same step)
         if max_row >= 2:
             group_start = 2
             for r in range(3, max_row + 2):
@@ -469,7 +506,7 @@ with tab_zip:
 
         st.info(
             f"Ready to process **{len(selected_slice)} steps** in **{num_batches} batch(es)** under **{engineer_level}** mode "
-            f"(Estimated time: **{est_str}**). Process Step & Requirements cells will be merged vertically in Excel."
+            f"(Estimated time: **{est_str}**). Severity, Classification, Occurrence, Detection, RPN & Low-Cost Actions will be auto-filled."
         )
 
         if st.button("⚡ Start Batch Generation", type="primary", disabled=(len(selected_slice) == 0)):
@@ -504,7 +541,6 @@ with tab_zip:
                         f"⏳ Processing **Batch {b_idx + 1}/{num_batches}** ({first_id} to {last_id}) — **{pct}%** | {eta_text}"
                     )
 
-                    # Build combined prompt for this batch
                     steps_payload = []
                     for lbl in chunk_labels:
                         info = st.session_state.awm_steps[lbl]
@@ -523,10 +559,14 @@ with tab_zip:
                            - `requirements`: Assembly specifications and quantities
                            - `failure_mode`: Specific failure mode for this step
                            - `failure_effect`: Detailed impact on the assembly or end customer
+                           - `severity`: Integer 1-10
+                           - `classification`: 'CC', 'SC', or ''
                            - `failure_cause`: Specific root cause (operator, jig, machine, material)
-                           - `prevention_controls`: Current prevention controls (WI, Pokayoke, daily check)
-                           - `detection_controls`: Current detection controls (visual inspection, sensor, check)
-                           - `recommended_actions`: Practical corrective/preventive actions (e.g., Add instruction in WI/E-SOP, Pokayoke verification, daily parameter check)
+                           - `occurrence`: Integer 1-10
+                           - `prevention_controls`: Current prevention controls (WI, mechanical jig pin, daily check)
+                           - `detection_controls`: Current detection controls (visual inspection, self-check)
+                           - `detection`: Integer 1-10
+                           - `recommended_actions`: Zero/low-cost practical actions ONLY (e.g., Add callout/photo in WI/E-SOP, simple mechanical guide/stopper on jig, OPL briefing)
                         """
                     else:
                         batch_role_prompt = f"""
@@ -536,20 +576,26 @@ with tab_zip:
                         For EACH step provided:
                         1. Use the exact `step_id` shown after `STEP_ID:`.
                         2. Create 1 to 2 concise, standard Potential Failure Modes per step.
-                        3. IMPORTANT - REUSE STANDARD ANSWERS FOR REPEATED PROCESSES: If multiple steps perform similar routine operations (such as multiple 'PCB Breaking', 'Fasten Screw', 'Cable Connection', 'Label Sticking', or 'Visual Check' steps), reuse the exact same standardized `failure_mode`, `failure_effect`, `failure_cause`, `prevention_controls`, `detection_controls`, and `recommended_actions` across those similar steps instead of writing unique variations.
+                        3. IMPORTANT - REUSE STANDARD ANSWERS FOR REPEATED PROCESSES: If multiple steps perform similar routine operations (such as multiple 'PCB Breaking', 'Fasten Screw', 'Cable Connection', 'Label Sticking', or 'Visual Check' steps), reuse the exact same standardized `failure_mode`, `failure_effect`, `severity`, `classification`, `failure_cause`, `occurrence`, `prevention_controls`, `detection_controls`, `detection`, and `recommended_actions` across those similar steps instead of writing unique variations.
                         4. Keep the wording short, simple, and shop-floor standard:
                            - `process_step`: Step code, sequence, operation, part numbers
                            - `requirements`: Basic assembly requirement
                            - `failure_mode`: Standard failure mode (e.g., Missing screw, PCB crack, Wrong part)
                            - `failure_effect`: Simple impact (e.g., Part loose, Functional failure, NG assembly)
+                           - `severity`: Integer 1-10
+                           - `classification`: 'CC', 'SC', or ''
                            - `failure_cause`: Common cause (e.g., Operator miss, Improper handling)
+                           - `occurrence`: Integer 1-10
                            - `prevention_controls`: Standard prevention (e.g., Follow WI / E-SOP, Operator training)
                            - `detection_controls`: Standard detection (e.g., Operator self-check, Visual inspection)
-                           - `recommended_actions`: Simple action (e.g., Follow WI, Remind operator during briefing)
+                           - `detection`: Integer 1-10
+                           - `recommended_actions`: Simple zero/low-cost action (e.g., Add visual note in WI, Remind operator during briefing, First-piece check)
                         """
 
                     batch_prompt = f"""
                     {batch_role_prompt}
+
+                    {SCORING_AND_BUDGET_RULES}
 
                     E-SOP STEPS DATA:
                     {chr(10).join(steps_payload)}
@@ -560,7 +606,6 @@ with tab_zip:
                         parsed = json.loads(resp.text)
                         items = parsed.get("items", [])
 
-                        # Track seen step_ids so Process Step & Requirements appear only ONCE per step
                         seen_step_ids = set()
                         for item in items:
                             sid = item.get("step_id", "").strip()
@@ -568,19 +613,24 @@ with tab_zip:
                             if sid:
                                 seen_step_ids.add(sid)
 
+                            sev = clamp_rating(item.get("severity"), 6)
+                            occ = clamp_rating(item.get("occurrence"), 3)
+                            det = clamp_rating(item.get("detection"), 5)
+                            rpn = sev * occ * det
+
                             all_batch_rows.append({
                                 "Process Step / Function": item["process_step"] if is_first_for_step else "",
                                 "Requirements": item["requirements"] if is_first_for_step else "",
                                 "Potential Failure Mode": item["failure_mode"],
                                 "Potential Effects of Failure": item["failure_effect"],
-                                "Severity": None,
-                                "Classification": "",
+                                "Severity": sev,
+                                "Classification": item.get("classification", ""),
                                 "Potential Causes of Failure": item["failure_cause"],
-                                "Occurrence": None,
+                                "Occurrence": occ,
                                 "Current Process Controls (Prevention)": item["prevention_controls"],
                                 "Current Process Controls (Detection)": item["detection_controls"],
-                                "Detection": None,
-                                "RPN": None,
+                                "Detection": det,
+                                "RPN": rpn,
                                 "Recommended Actions": item.get("recommended_actions", ""),
                                 "Responsibility & Target Completion Date": "",
                                 "Actions Taken & Completion Date": "",
@@ -590,7 +640,6 @@ with tab_zip:
                                 "New RPN": None,
                             })
 
-                        # Small pause to respect free-tier RPM limits
                         if b_idx < num_batches - 1:
                             time.sleep(1.2)
 
@@ -621,7 +670,6 @@ with tab_zip:
                             f"Excel File Ready! ({len(all_batch_rows)} failure mode rows generated in {el_str} [{engineer_level}]; cells merged)."
                         )
 
-        # Display Download Button immediately next to completion message (no heavy web table)
         if st.session_state.batch_excel_bytes is not None:
             dl_col1, dl_col2 = st.columns([2, 1])
             with dl_col1:
